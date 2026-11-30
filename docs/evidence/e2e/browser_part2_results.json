@@ -1,0 +1,37 @@
+[
+ [
+  "never-seen application is UNKNOWN (grey), not UP",
+  true,
+  "NeverSeen_Service | HEARTBEAT UNKNOWN | Last heartbeat | never received | Time elapsed | never | Expected every | 30 s \u00b7 timeout 30 s | Monitoring | Active"
+ ],
+ [
+  "ES outage: statuses frozen, nothing marked DOWN",
+  true,
+  "{\"AT_Trades\": \"UP\", \"OrdersStatus_Update\": \"UP\", \"NeverSeen_Service\": \"UNKNOWN\"}"
+ ],
+ [
+  "ES outage shown on cards and sidebar",
+  true,
+  "Paused \u2014 Elasticsearch unavailable\nElasticsearch unavailable: Elasticsearch unreachable: ConnectionError (mock)"
+ ],
+ [
+  "ES recovery clears banner live",
+  true,
+  ""
+ ],
+ [
+  "stream loss shown, last data kept",
+  true,
+  ""
+ ],
+ [
+  "reconnected automatically after restart, no page reload",
+  true,
+  ""
+ ],
+ [
+  "data persisted across restart (SQLite)",
+  true,
+  ""
+ ]
+]

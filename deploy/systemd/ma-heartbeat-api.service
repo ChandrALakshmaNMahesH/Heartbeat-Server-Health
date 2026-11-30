@@ -1,0 +1,39 @@
+# Modern Algos Heartbeat Platform - web process (UI + API + live updates), port from .env (8090).
+# New unit name (ma-heartbeat-*) so it can never collide with existing heartbeat/emailer units.
+[Unit]
+Description=Modern Algos Heartbeat Platform - web (UI + API)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ma-heartbeat
+Group=ma-heartbeat
+WorkingDirectory=/opt/modern-algos-heartbeat-platform/current/backend
+Environment=ENV_FILE=/opt/modern-algos-heartbeat-platform/.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/modern-algos-heartbeat-platform/current/venv/bin/python -m app.serve
+# Graceful shutdown: SIGTERM, uvicorn closes live streams after 5 s, systemd waits up to 20 s.
+KillSignal=SIGTERM
+TimeoutStopSec=20
+Restart=on-failure
+RestartSec=5
+# Resource limits (cgroup): never let this service starve Elasticsearch/Grafana/Prometheus.
+MemoryMax=384M
+MemoryHigh=300M
+CPUQuota=50%
+TasksMax=128
+# Hardening: read-only system, writable only where the platform keeps its own data.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/modern-algos-heartbeat-platform/data /opt/modern-algos-heartbeat-platform/logs
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

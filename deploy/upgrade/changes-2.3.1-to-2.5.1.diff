@@ -1,0 +1,1590 @@
+diff -ruN a/backend/app/__init__.py b/backend/app/__init__.py
+--- a/backend/app/__init__.py	2026-11-18 11:28:36.013077241 +0000
++++ b/backend/app/__init__.py	2026-11-18 11:28:36.017402479 +0000
+@@ -1,3 +1,3 @@
+ """Modern Algos Multi-Broker Heartbeat Monitoring Platform - backend package."""
+ 
+-__version__ = "2.3.1"
++__version__ = "2.5.1"
+diff -ruN a/backend/app/api/v1/server_health.py b/backend/app/api/v1/server_health.py
+--- a/backend/app/api/v1/server_health.py	1970-01-01 00:00:00.000000000 +0000
++++ b/backend/app/api/v1/server_health.py	2026-11-18 11:28:36.016077193 +0000
+@@ -0,0 +1,78 @@
++"""Server Health (Prometheus, read-only): per-broker server metrics, and the server list for Settings."""
++from __future__ import annotations
++
++from fastapi import APIRouter, Depends, Query, Request
++from pydantic import BaseModel, Field
++from sqlalchemy.orm import Session
++
++from app.api.deps import AccessScope, client_ip, get_db, require_perm
++from app.core.errors import AppError, BadRequest, NotFound
++from app.core.permissions import P_READ, P_SETTINGS_MANAGE
++from app.integrations.prometheus.client import PromGateway, PrometheusQueryError, PrometheusUnavailable, get_prom_gateway
++from app.models import Broker
++from app.monitoring import server_health as sh
++from app.services.audit import audit
++from app.services.settings_service import get_setting, set_setting
++
++router = APIRouter(tags=["Server health"])
++
++
++def get_prom() -> PromGateway:
++    return get_prom_gateway()
++
++
++def _down(exc: Exception) -> AppError:
++    return AppError(503, "prometheus_unavailable", "Prometheus is not reachable; server metrics cannot be read now")
++
++
++@router.get("/brokers/{broker_id}/server-health", summary="CPU, memory, storage, network... of the broker's servers")
++def broker_server_health(broker_id: int, range: str = Query("1h"), scope: AccessScope = Depends(require_perm(P_READ)),  # noqa: A002
++                         db: Session = Depends(get_db), prom: PromGateway = Depends(get_prom)):
++    b = db.get(Broker, broker_id)
++    if b is None or not scope.can_see_broker(b.id):
++        raise NotFound("Broker")
++    if range not in sh.RANGES:
++        raise BadRequest("range must be one of " + ", ".join(sh.RANGES))
++    try:
++        return sh.broker_health(db, prom, b.code, range)
++    except PrometheusUnavailable as exc:
++        raise _down(exc) from exc
++    except PrometheusQueryError as exc:
++        raise BadRequest(f"Prometheus query failed: {exc}") from exc
++
++
++@router.get("/servers", summary="Servers found in Prometheus, with the broker each one is shown under (admins)")
++def list_servers(scope: AccessScope = Depends(require_perm(P_SETTINGS_MANAGE)), db: Session = Depends(get_db),
++                 prom: PromGateway = Depends(get_prom)):
++    try:
++        return {"items": sh.list_servers(db, prom)}
++    except PrometheusUnavailable as exc:
++        raise _down(exc) from exc
++    except PrometheusQueryError as exc:
++        raise BadRequest(f"Prometheus query failed: {exc}") from exc
++
++
++class ServerNameIn(BaseModel):
++    name: str = Field("", max_length=64)
++
++
++@router.put("/servers/{server_id}/name", summary="Give a server a display name (empty = use its host name)")
++def rename_server(server_id: str, body: ServerNameIn, request: Request,
++                  scope: AccessScope = Depends(require_perm(P_SETTINGS_MANAGE)), db: Session = Depends(get_db),
++                  prom: PromGateway = Depends(get_prom)):
++    try:
++        known = {s["id"] for s in sh.discover(prom)}
++    except PrometheusUnavailable as exc:
++        raise _down(exc) from exc
++    names = dict(get_setting(db, "metrics.server_names") or {})
++    if server_id not in known and server_id not in names:
++        raise NotFound("Server")
++    name = " ".join(body.name.split())
++    if name:
++        names[server_id] = name
++    else:
++        names.pop(server_id, None)
++    set_setting(db, "metrics.server_names", names, scope.user.username)
++    audit(db, scope.user, "server.rename", "server", server_id, {"name": name or None}, client_ip(request))
++    sh.clear_cache()
++    return {"id": server_id, "name": name or None}
+diff -ruN a/backend/app/core/config.py b/backend/app/core/config.py
+--- a/backend/app/core/config.py	2026-11-18 11:28:36.014275069 +0000
++++ b/backend/app/core/config.py	2026-11-18 11:28:36.016172619 +0000
+@@ -54,6 +54,12 @@
+     login_lockout_minutes: int = 15
+ 
+     # Elasticsearch (read-only)
++    # Prometheus (Server Health), read-only HTTP API. Credentials stay on the server, never sent to the browser.
++    prometheus_url: str = "http://127.0.0.1:9090"
++    prometheus_username: str = ""
++    prometheus_password: str = ""
++    prometheus_verify_certs: bool = True
++    prometheus_timeout_seconds: int = 10
+     es_url: str = "http://127.0.0.1:9200"
+     es_username: str = ""
+     es_password: str = ""
+diff -ruN a/backend/app/discovery/engine.py b/backend/app/discovery/engine.py
+--- a/backend/app/discovery/engine.py	2026-11-18 11:28:36.012995043 +0000
++++ b/backend/app/discovery/engine.py	2026-11-18 11:28:36.017058940 +0000
+@@ -98,7 +98,10 @@
+              "skipped_ignored": 0}
+     now = utcnow()
+     all_apps = not get_setting(db, "discovery.monitor_only_heartbeat_apps")
+-    created_now: dict[str, DiscoveryRecord] = {}  # same app in several daily indices -> one record
++    # The same application usually appears in several daily indices (kedia-2026.11.12,
++    # kedia-2026.11.13...) which all share one record key; records created in this run are
++    # not flushed yet, so they are remembered here instead of inserted twice.
++    created_now: dict[str, DiscoveryRecord] = {}
+     for row in rows:
+         if row.ignored:
+             stats["skipped_ignored"] += 1
+diff -ruN a/backend/app/integrations/prometheus/client.py b/backend/app/integrations/prometheus/client.py
+--- a/backend/app/integrations/prometheus/client.py	1970-01-01 00:00:00.000000000 +0000
++++ b/backend/app/integrations/prometheus/client.py	2026-11-18 11:28:36.016876759 +0000
+@@ -0,0 +1,90 @@
++"""Minimal read-only client for the Prometheus HTTP API (instant and range queries only).
++
++Uses the standard library, so nothing new is installed. Only GET requests to
++/api/v1/query and /api/v1/query_range are made; Prometheus is never configured or changed.
++"""
++from __future__ import annotations
++
++import base64
++import json
++import ssl
++import threading
++import urllib.error
++import urllib.parse
++import urllib.request
++from typing import Protocol
++
++from app.core.config import Settings, get_settings
++from app.integrations.elasticsearch.client import scrub
++
++
++class PrometheusUnavailable(Exception):
++    pass
++
++
++class PrometheusQueryError(Exception):
++    pass
++
++
++class PromGateway(Protocol):
++    def query(self, promql: str) -> list[dict]: ...
++    def query_range(self, promql: str, start: float, end: float, step: float) -> list[dict]: ...
++
++
++class PrometheusClient:
++    def __init__(self, settings: Settings | None = None):
++        s = settings or get_settings()
++        self.base = s.prometheus_url.rstrip("/")
++        self.timeout = s.prometheus_timeout_seconds
++        self.headers = {"Accept": "application/json"}
++        if s.prometheus_username:
++            tok = base64.b64encode(f"{s.prometheus_username}:{s.prometheus_password}".encode()).decode()
++            self.headers["Authorization"] = f"Basic {tok}"
++        self.ctx = None
++        if self.base.startswith("https") and not s.prometheus_verify_certs:
++            self.ctx = ssl._create_unverified_context()  # noqa: S323 - opt-in, internal endpoint
++
++    def _get(self, path: str, params: dict) -> list[dict]:
++        url = f"{self.base}{path}?{urllib.parse.urlencode(params)}"
++        req = urllib.request.Request(url, headers=self.headers, method="GET")
++        try:
++            with urllib.request.urlopen(req, timeout=self.timeout, context=self.ctx) as r:  # noqa: S310
++                body = json.loads(r.read().decode())
++        except urllib.error.HTTPError as exc:
++            try:
++                err = json.loads(exc.read().decode()).get("error", "")
++            except Exception:  # noqa: BLE001
++                err = ""
++            if exc.code in (400, 422):
++                raise PrometheusQueryError(scrub(err or f"HTTP {exc.code}")[:300]) from exc
++            raise PrometheusUnavailable(f"Prometheus answered HTTP {exc.code}") from exc
++        except (urllib.error.URLError, TimeoutError, OSError) as exc:
++            raise PrometheusUnavailable("Prometheus is not reachable") from exc
++        if body.get("status") != "success":
++            raise PrometheusQueryError(scrub(str(body.get("error", "query failed")))[:300])
++        return body.get("data", {}).get("result", [])
++
++    def query(self, promql: str) -> list[dict]:
++        return self._get("/api/v1/query", {"query": promql})
++
++    def query_range(self, promql: str, start: float, end: float, step: float) -> list[dict]:
++        return self._get("/api/v1/query_range", {"query": promql, "start": f"{start:.3f}", "end": f"{end:.3f}",
++                                                 "step": f"{step:g}"})
++
++
++_gw: PromGateway | None = None
++_lock = threading.Lock()
++
++
++def get_prom_gateway() -> PromGateway:
++    global _gw
++    with _lock:
++        if _gw is None:
++            _gw = PrometheusClient()
++        return _gw
++
++
++def set_prom_gateway(gw: PromGateway | None) -> None:
++    global _gw
++    with _lock:
++        _gw = gw
+diff -ruN a/backend/app/main.py b/backend/app/main.py
+--- a/backend/app/main.py	2026-11-18 11:28:36.012213120 +0000
++++ b/backend/app/main.py	2026-11-18 11:28:36.017388351 +0000
+@@ -29,6 +29,7 @@
+     settings,
+     sources,
+     stream,
++    server_health,
+     users,
+ )
+ from app.core.config import get_settings
+@@ -160,7 +161,7 @@
+     app.add_middleware(SecurityHeaders)
+     v1 = APIRouter(prefix="/api/v1")
+     for module in (auth, health, sources, brokers, hosts, applications, discovery, monitoring, alerts, users,
+-                   settings, stream):
++                   settings, stream, server_health):
+         v1.include_router(module.router)
+     app.include_router(v1)
+     if s.frontend_dist:
+diff -ruN a/backend/app/monitoring/server_health.py b/backend/app/monitoring/server_health.py
+--- a/backend/app/monitoring/server_health.py	1970-01-01 00:00:00.000000000 +0000
++++ b/backend/app/monitoring/server_health.py	2026-11-18 11:28:36.017024835 +0000
+@@ -0,0 +1,292 @@
++"""Server Health: CPU, memory, disks, network, disk activity and uptime of servers, read from
++the existing Prometheus (read-only). Works with windows_exporter and node_exporter.
++
++* Servers are found automatically: every Prometheus target that exposes windows_exporter or
++  node_exporter metrics.
++* Which broker a server belongs to is decided by an administrator in Settings
++  (`metrics.server_brokers`); it is never guessed.
++* The browser only gets an opaque server id and a display name (exporter host name or a
++  name given in Settings) - never the Prometheus target address / IP.
++"""
++from __future__ import annotations
++
++import hashlib
++import re
++import threading
++import time
++
++from sqlalchemy.orm import Session
++
++from app.integrations.prometheus.client import PromGateway
++from app.services.settings_service import get_setting
++
++RANGES = {"1h": (3600, 15), "6h": (6 * 3600, 90), "24h": (86400, 360), "7d": (7 * 86400, 2520)}  # seconds, step
++CACHE_SECONDS = 10.0
++DISCOVERY_WINDOW = "1d"   # a server that stopped reporting stays listed (as DOWN) for a day
++
++WIN_NIC = 'nic!~"isatap.*|Teredo.*|6to4.*|Loopback.*"'
++WIN_VOL = 'volume!~"HarddiskVolume.*"'
++LNX_NIC = 'device!~"lo|veth.*|docker.*|br-.*|virbr.*|cni.*|flannel.*"'
++LNX_FS = 'fstype!~"tmpfs|overlay|squashfs|devtmpfs|ramfs|nsfs|fuse.*|autofs|proc|sysfs"'
++
++def _both(a: str, b: str, flt: str) -> str:
++    """Errors in + out over the last hour (either counter may be missing)."""
++    x = "sum by (instance) (increase(" + a + "{S," + flt + "}[1h]))"
++    y = "sum by (instance) (increase(" + b + "{S," + flt + "}[1h]))"
++    return f"(({x} + {y}) or {x} or {y})"
++
++
++Q = {
++    "windows": {
++        "total": "(max by (instance) (windows_cs_physical_memory_bytes{S}) or max by (instance) (windows_memory_physical_total_bytes{S}))",
++        "free": "(max by (instance) (windows_os_physical_memory_free_bytes{S}) or max by (instance) (windows_memory_physical_free_bytes{S}))",
++        "cpu": '100 * (1 - avg by (instance) (rate(windows_cpu_time_total{S,mode="idle"}[W])))',
++        "net_in": "sum by (instance) (rate(windows_net_bytes_received_total{S," + WIN_NIC + "}[W]))",
++        "net_out": "sum by (instance) (rate(windows_net_bytes_sent_total{S," + WIN_NIC + "}[W]))",
++        "disk_read": "sum by (instance) (rate(windows_logical_disk_read_bytes_total{S," + WIN_VOL + "}[W]))",
++        "disk_write": "sum by (instance) (rate(windows_logical_disk_write_bytes_total{S," + WIN_VOL + "}[W]))",
++        "boot": "(max by (instance) (windows_system_system_up_time{S}) or max by (instance) (windows_system_boot_time_timestamp_seconds{S}))",
++        "cores": '(max by (instance) (windows_cs_logical_processors{S}) or count by (instance) (windows_cpu_time_total{S,mode="idle"}))',
++        "procs": "max by (instance) (windows_os_processes{S})",
++        "vol_size": "max by (instance, volume) (windows_logical_disk_size_bytes{S," + WIN_VOL + "})",
++        "vol_free": "max by (instance, volume) (windows_logical_disk_free_bytes{S," + WIN_VOL + "})",
++        "cpu_user": '100 * avg by (instance) (rate(windows_cpu_time_total{S,mode="user"}[W]))',
++        "cpu_system": '100 * avg by (instance) (rate(windows_cpu_time_total{S,mode="privileged"}[W]))',
++        "cached": "max by (instance) (windows_memory_cache_bytes{S})",
++        "swap_total": "max by (instance) (windows_os_paging_limit_bytes{S})",
++        "swap_free": "max by (instance) (windows_os_paging_free_bytes{S})",
++        "threads": "max by (instance) (windows_system_threads{S})",
++        "queue": "max by (instance) (windows_system_processor_queue_length{S})",
++        "tcp": "sum by (instance) (windows_tcp_connections_established{S})",
++        "iops_read": "sum by (instance) (rate(windows_logical_disk_reads_total{S," + WIN_VOL + "}[W]))",
++        "iops_write": "sum by (instance) (rate(windows_logical_disk_writes_total{S," + WIN_VOL + "}[W]))",
++        "vol_busy": "100 * (1 - max by (instance, volume) (rate(windows_logical_disk_idle_seconds_total{S," + WIN_VOL + "}[W])))",
++        "net_errors": _both("windows_net_packets_received_errors_total", "windows_net_packets_outbound_errors_total", WIN_NIC),
++        "link_speed": "max by (instance) (windows_net_current_bandwidth_bytes{S," + WIN_NIC + "})",
++        "name": "windows_cs_hostname{S}", "name_label": "hostname",
++        "os": "windows_os_info{S}", "os_label": "product",
++        "find": "max by (instance, job) (last_over_time(windows_cs_physical_memory_bytes[" + DISCOVERY_WINDOW + "]) "
++                "or last_over_time(windows_memory_physical_total_bytes[" + DISCOVERY_WINDOW + "]))",
++    },
++    "linux": {
++        "total": "max by (instance) (node_memory_MemTotal_bytes{S})",
++        "free": "max by (instance) (node_memory_MemAvailable_bytes{S})",
++        "cpu": '100 * (1 - avg by (instance) (rate(node_cpu_seconds_total{S,mode="idle"}[W])))',
++        "net_in": "sum by (instance) (rate(node_network_receive_bytes_total{S," + LNX_NIC + "}[W]))",
++        "net_out": "sum by (instance) (rate(node_network_transmit_bytes_total{S," + LNX_NIC + "}[W]))",
++        "disk_read": "sum by (instance) (rate(node_disk_read_bytes_total{S}[W]))",
++        "disk_write": "sum by (instance) (rate(node_disk_written_bytes_total{S}[W]))",
++        "boot": "max by (instance) (node_boot_time_seconds{S})",
++        "cores": 'count by (instance) (node_cpu_seconds_total{S,mode="idle"})',
++        "procs": "max by (instance) (node_procs_running{S})",
++        "vol_size": "max by (instance, mountpoint) (node_filesystem_size_bytes{S," + LNX_FS + "})",
++        "vol_free": "max by (instance, mountpoint) (node_filesystem_avail_bytes{S," + LNX_FS + "})",
++        "cpu_user": '100 * avg by (instance) (rate(node_cpu_seconds_total{S,mode="user"}[W]))',
++        "cpu_system": '100 * avg by (instance) (rate(node_cpu_seconds_total{S,mode="system"}[W]))',
++        "cached": "max by (instance) (node_memory_Cached_bytes{S} + node_memory_Buffers_bytes{S})",
++        "swap_total": "max by (instance) (node_memory_SwapTotal_bytes{S})",
++        "swap_free": "max by (instance) (node_memory_SwapFree_bytes{S})",
++        "threads": "max by (instance) (node_processes_threads{S})",
++        "queue": "max by (instance) (node_load1{S})",
++        "tcp": "max by (instance) (node_netstat_Tcp_CurrEstab{S})",
++        "iops_read": "sum by (instance) (rate(node_disk_reads_completed_total{S}[W]))",
++        "iops_write": "sum by (instance) (rate(node_disk_writes_completed_total{S}[W]))",
++        "vol_busy": "100 * max by (instance, device) (rate(node_disk_io_time_seconds_total{S}[W]))",
++        "net_errors": _both("node_network_receive_errs_total", "node_network_transmit_errs_total", LNX_NIC),
++        "link_speed": "max by (instance) (node_network_speed_bytes{S," + LNX_NIC + "})",
++        "name": "node_uname_info{S}", "name_label": "nodename",
++        "os": "node_os_info{S}", "os_label": "pretty_name",
++        "find": "max by (instance, job) (last_over_time(node_memory_MemTotal_bytes[" + DISCOVERY_WINDOW + "]))",
++    },
++}
++
++_cache: dict[tuple, tuple[float, object]] = {}
++_lock = threading.Lock()
++
++
++def server_id(job: str, instance: str) -> str:
++    return hashlib.sha256(f"{job}|{instance}".encode()).hexdigest()[:12]
++
++
++def _cached(key: tuple, fn):
++    with _lock:
++        hit = _cache.get(key)
++        if hit and time.monotonic() - hit[0] < CACHE_SECONDS:
++            return hit[1]
++    val = fn()
++    with _lock:
++        if len(_cache) > 200:
++            _cache.clear()
++        _cache[key] = (time.monotonic(), val)
++    return val
++
++
++def clear_cache() -> None:
++    with _lock:
++        _cache.clear()
++
++
++def _q(kind: str, key: str, instances: list[str], window: str = "2m") -> str:
++    sel = 'instance=~"' + "|".join(re.escape(i).replace("\\", "\\\\") for i in instances) + '"'
++    return Q[kind][key].replace("{S,", "{" + sel + ",").replace("{S}", "{" + sel + "}").replace("[W]", f"[{window}]")
++
++
++def _num(v) -> float | None:
++    try:
++        f = float(v)
++        return None if f != f or f in (float("inf"), float("-inf")) else f
++    except (TypeError, ValueError):
++        return None
++
++
++def _by_instance(rows: list[dict]) -> dict[str, float | None]:
++    return {r["metric"].get("instance", ""): _num(r.get("value", [0, None])[1]) for r in rows}
++
++
++def discover(prom: PromGateway) -> list[dict]:
++    """Every server Prometheus scrapes with windows_exporter or node_exporter (internal: includes instance)."""
++    def run():
++        up = {(r["metric"].get("job", ""), r["metric"].get("instance", "")): _num(r["value"][1])
++              for r in prom.query("up")}
++        out = []
++        for kind in ("windows", "linux"):
++            for r in prom.query(Q[kind]["find"]):
++                job, inst = r["metric"].get("job", ""), r["metric"].get("instance", "")
++                out.append({"id": server_id(job, inst), "kind": kind, "job": job, "instance": inst,
++                            "up": up.get((job, inst)) == 1.0})
++        return out
++    return _cached(("discover",), run)  # type: ignore[return-value]
++
++
++def _labels(prom: PromGateway, kind: str, instances: list[str], key: str) -> dict[str, str]:
++    lab = Q[kind][key + "_label"]
++    return {r["metric"].get("instance", ""): r["metric"].get(lab, "") for r in prom.query(_q(kind, key, instances))}
++
++
++def list_servers(db: Session, prom: PromGateway) -> list[dict]:
++    """For Settings: all servers with display name and the broker linked to each (no addresses)."""
++    servers = discover(prom)
++    names = dict(get_setting(db, "metrics.server_names") or {})
++    links = dict(get_setting(db, "metrics.server_brokers") or {})
++    host = {}
++    for kind in ("windows", "linux"):
++        inst = [s["instance"] for s in servers if s["kind"] == kind]
++        if inst:
++            host.update(_labels(prom, kind, inst, "name"))
++    out = [{"id": s["id"], "name": names.get(s["id"]) or host.get(s["instance"]) or f"{s['job']} server",
++            "host_name": host.get(s["instance"]) or None, "custom_name": names.get(s["id"]),
++            "kind": s["kind"], "up": s["up"], "broker_code": links.get(s["id"])} for s in servers]
++    return sorted(out, key=lambda x: x["name"].lower())
++
++
++def broker_server_ids(db: Session, broker_code: str) -> list[str]:
++    links = dict(get_setting(db, "metrics.server_brokers") or {})
++    return sorted(i for i, c in links.items() if c.lower() == broker_code.lower())
++
++
++def broker_health(db: Session, prom: PromGateway, broker_code: str, rng: str = "1h") -> dict:
++    if rng not in RANGES:
++        raise ValueError("range must be one of " + ", ".join(RANGES))
++    ids = set(broker_server_ids(db, broker_code))
++    if not ids:
++        return {"range": rng, "servers": []}
++    names = dict(get_setting(db, "metrics.server_names") or {})
++    servers = [s for s in discover(prom) if s["id"] in ids][:20]
++    key = ("health", tuple(sorted(s["id"] for s in servers)), rng)
++    return _cached(key, lambda: _health(prom, servers, names, rng))  # type: ignore[return-value]
++
++
++def _health(prom: PromGateway, servers: list[dict], names: dict, rng: str) -> dict:
++    span, step = RANGES[rng]
++    end = time.time()
++    start = end - span
++    window = f"{max(120, int(step * 4))}s"
++    result = []
++    for kind in ("windows", "linux"):
++        group = [s for s in servers if s["kind"] == kind]
++        if not group:
++            continue
++        inst = [s["instance"] for s in group]
++        now = {k: _by_instance(prom.query(_q(kind, k, inst))) for k in
++               ("total", "free", "cpu", "net_in", "net_out", "disk_read", "disk_write", "boot", "cores", "procs",
++                "cpu_user", "cpu_system", "cached", "swap_total", "swap_free", "threads", "queue", "tcp",
++                "iops_read", "iops_write", "net_errors", "link_speed")}
++        busy: dict[str, dict[str, float | None]] = {}
++        for r in prom.query(_q(kind, "vol_busy", inst)):
++            m = r["metric"]
++            busy.setdefault(m.get("instance", ""), {})[m.get("volume") or m.get("device") or "?"] = _num(r["value"][1])
++        host = _labels(prom, kind, inst, "name")
++        osn = _labels(prom, kind, inst, "os")
++        vols: dict[str, dict[str, dict]] = {}
++        vl = "volume" if kind == "windows" else "mountpoint"
++        for k in ("vol_size", "vol_free"):
++            for r in prom.query(_q(kind, k, inst)):
++                v = vols.setdefault(r["metric"].get("instance", ""), {}).setdefault(r["metric"].get(vl, "?"), {})
++                v[k] = _num(r["value"][1])
++        series: dict[str, dict[str, list]] = {}
++        mem_q = f"100 * (1 - {_q(kind, 'free', inst)} / {_q(kind, 'total', inst)})"
++        for name, q in (("cpu", _q(kind, "cpu", inst, window)), ("memory", mem_q),
++                        ("net_in", _q(kind, "net_in", inst, window)), ("net_out", _q(kind, "net_out", inst, window)),
++                        ("disk_read", _q(kind, "disk_read", inst, window)),
++                        ("disk_write", _q(kind, "disk_write", inst, window))):
++            for r in prom.query_range(q, start, end, step):
++                series.setdefault(r["metric"].get("instance", ""), {})[name] = [
++                    [float(t), _num(v)] for t, v in r.get("values", [])]
++        for s in group:
++            i = s["instance"]
++            total, free = now["total"].get(i), now["free"].get(i)
++            disks = []
++            for vol, d in sorted(vols.get(i, {}).items()):
++                size, fr = d.get("vol_size"), d.get("vol_free")
++                if not size:
++                    continue
++                disks.append({"name": vol, "size_bytes": size, "free_bytes": fr,
++                              "used_bytes": None if fr is None else size - fr,
++                              "used_pct": None if fr is None else round(100 * (1 - fr / size), 1),
++                              "busy_pct": busy.get(i, {}).get(vol)})
++            boot = now["boot"].get(i)
++            ser = series.get(i, {})
++            result.append({
++                "id": s["id"], "kind": kind,
++                "name": names.get(s["id"]) or host.get(i) or f"{s['job']} server",
++                "host_name": host.get(i) or None, "os": osn.get(i) or None,
++                "up": s["up"],
++                "cpu_pct": now["cpu"].get(i), "cores": now["cores"].get(i),
++                "cpu_user_pct": now["cpu_user"].get(i), "cpu_system_pct": now["cpu_system"].get(i),
++                "queue": now["queue"].get(i), "queue_label": "Processor queue" if kind == "windows" else "Load (1 min)",
++                "memory": {"total_bytes": total, "used_bytes": None if total is None or free is None else total - free,
++                           "available_bytes": free, "cached_bytes": now["cached"].get(i),
++                           "used_pct": None if not total or free is None else round(100 * (1 - free / total), 1)},
++                "swap": _swap(now["swap_total"].get(i), now["swap_free"].get(i), kind),
++                "storage": _storage(disks),
++                "disk_busy_pct": max((v for v in busy.get(i, {}).values() if v is not None), default=None),
++                "iops": {"read": now["iops_read"].get(i), "write": now["iops_write"].get(i)},
++                "tcp_connections": now["tcp"].get(i), "threads": now["threads"].get(i),
++                "network_errors_1h": now["net_errors"].get(i),
++                "link_speed_bytes": (now["link_speed"].get(i) or 0) > 0 and now["link_speed"].get(i) or None,
++                "disks": disks,
++                "network": {"in_bytes_per_s": now["net_in"].get(i), "out_bytes_per_s": now["net_out"].get(i)},
++                "disk_io": {"read_bytes_per_s": now["disk_read"].get(i), "write_bytes_per_s": now["disk_write"].get(i)},
++                "uptime_seconds": None if boot is None else max(0.0, end - boot),
++                "processes": now["procs"].get(i),
++                "series": {k: ser.get(k, []) for k in ("cpu", "memory", "net_in", "net_out", "disk_read", "disk_write")},
++            })
++    result.sort(key=lambda x: x["name"].lower())
++    return {"range": rng, "step_seconds": step, "from": start, "to": end, "servers": result}
++
++
++def _swap(total, free, kind) -> dict:
++    label = "Page file" if kind == "windows" else "Swap"
++    if not total:
++        return {"label": label, "total_bytes": total, "used_bytes": None, "used_pct": None}
++    used = None if free is None else total - free
++    return {"label": label, "total_bytes": total, "used_bytes": used,
++            "used_pct": None if used is None else round(100 * used / total, 1)}
++
++
++def _storage(disks: list[dict]) -> dict:
++    size = sum(d["size_bytes"] or 0 for d in disks)
++    free = sum(d["free_bytes"] or 0 for d in disks if d["free_bytes"] is not None)
++    return {"total_bytes": size or None, "free_bytes": free if size else None,
++            "used_bytes": size - free if size else None,
++            "used_pct": round(100 * (1 - free / size), 1) if size else None}
+diff -ruN a/backend/app/services/live.py b/backend/app/services/live.py
+--- a/backend/app/services/live.py	2026-11-18 11:28:36.012554542 +0000
++++ b/backend/app/services/live.py	2026-11-18 11:28:36.016758770 +0000
+@@ -104,13 +104,15 @@
+         })
+ 
+     brokers_out = []
++    links = dict(get_setting(db, "metrics.server_brokers") or {})
+     for b in brokers:
+         mine = [a for a in apps_out if a["broker_id"] == b.id]
+         last = max((a["last_heartbeat_at"] for a in mine if a["last_heartbeat_at"]), default=None)
+         counts = {k: sum(1 for a in mine if a["status"] == k) for k in ("UP", "DOWN", "UNKNOWN", "DISABLED")}
+         brokers_out.append({"id": b.id, "code": b.code, "name": b.name, "enabled": b.enabled,
+                             "total": len(mine), **{k.lower(): v for k, v in counts.items()},
+-                            "last_activity_at": last})
++                            "last_activity_at": last,
++                            "servers": sum(1 for c in links.values() if c.lower() == b.code.lower())})
+ 
+     pend = db.query(DiscoveryRecord).filter(DiscoveryRecord.status == "PENDING_APPROVAL",
+                                             DiscoveryRecord.record_type == "UNKNOWN_BROKER")
+diff -ruN a/backend/app/services/settings_service.py b/backend/app/services/settings_service.py
+--- a/backend/app/services/settings_service.py	2026-11-18 11:28:36.012541325 +0000
++++ b/backend/app/services/settings_service.py	2026-11-18 11:28:36.016736221 +0000
+@@ -41,6 +41,9 @@
+                                                    "heartbeat message get a card; false (default) = every "
+                                                    "application of each broker gets a card"),
+         "discovery.index_patterns": (s.index_pattern_list, "Index patterns scanned by automatic discovery"),
++        "metrics.server_brokers": ({}, "Server Health: which Prometheus server is shown under which broker "
++                                       "({server id: broker code}); set by an administrator, never guessed"),
++        "metrics.server_names": ({}, "Server Health: display names given to servers ({server id: name})"),
+         "investigation.default_lookback_hours": (24, "Default time window for source investigation scans"),
+         "investigation.max_lookback_hours": (720, "Maximum time window an investigation scan may cover"),
+         "retention.heartbeat_event_days": (30, "Days to keep raw HEARTBEAT events (status changes are kept)"),
+@@ -102,6 +105,12 @@
+         if not isinstance(value, list) or not all(isinstance(v, str) and v.strip() for v in value):
+             raise ValueError("must be a list of non-empty strings")
+         value = [v.strip() for v in value]
++    elif isinstance(default, dict):
++        if not isinstance(value, dict) or len(value) > 200 or not all(
++                isinstance(k, str) and k.strip() and len(k) <= 255 and isinstance(v, str) and v.strip() and len(v) <= 64
++                for k, v in value.items()):
++            raise ValueError("must map host names to broker codes (at most 200)")
++        value = {k.strip(): v.strip() for k, v in value.items()}
+     elif isinstance(default, str):
+         if not isinstance(value, str) or not value.strip():
+             raise ValueError("must be a non-empty string")
+diff -ruN a/backend/app/workers/runner.py b/backend/app/workers/runner.py
+--- a/backend/app/workers/runner.py	2026-11-18 11:28:36.014182206 +0000
++++ b/backend/app/workers/runner.py	2026-11-18 11:28:36.017324396 +0000
+@@ -129,6 +129,7 @@
+                                result.duration_ms, result.polled)
+             es_ok = result.es_available
+             if not result.polled and es_ok:
++                # nothing monitored yet (fresh install): still report whether Elasticsearch answers
+                 try:
+                     self.es.info()
+                 except Exception:  # noqa: BLE001
+diff -ruN a/frontend/src/components/premium/AppGrid.tsx b/frontend/src/components/premium/AppGrid.tsx
+--- a/frontend/src/components/premium/AppGrid.tsx	1970-01-01 00:00:00.000000000 +0000
++++ b/frontend/src/components/premium/AppGrid.tsx	2026-11-18 11:28:36.020817985 +0000
+@@ -0,0 +1,94 @@
++import { memo, useMemo, useState } from "react";
++import { useNavigate } from "react-router-dom";
++import { ArrowDown, ArrowUp, ChevronRight } from "lucide-react";
++import { Elapsed, fmtStamp } from "@/live/time";
++import type { LiveApp, LiveBroker } from "@/live/types";
++
++type Col = "status" | "name" | "broker" | "last" | "expected" | "monitoring";
++const RANK: Record<string, number> = { DOWN: 0, UNKNOWN: 1, UP: 2, DISABLED: 3 };
++const PILL: Record<string, [string, string, string]> = {
++  UP: ["HEARTBEAT OK", "bg-pm-okbg text-pm-ok", "bg-pm-ok"],
++  DOWN: ["HEARTBEAT NOT OK", "bg-pm-badbg text-pm-bad", "bg-pm-bad"],
++  UNKNOWN: ["UNKNOWN", "bg-pm-unkbg text-pm-unk", "bg-pm-unk"],
++  DISABLED: ["MONITORING OFF", "bg-pm-unkbg text-pm-unk", "bg-pm-unk"],
++};
++
++/** Data-grid list of applications: sortable columns, live values, click a row for its history. */
++export function AppGrid({ apps, brokers, tz, showBroker }: { apps: LiveApp[]; brokers: LiveBroker[]; tz: string; showBroker?: boolean }) {
++  const [sort, setSort] = useState<{ col: Col; asc: boolean }>({ col: "status", asc: true });
++  const byId = useMemo(() => new Map(brokers.map((b) => [b.id, b])), [brokers]);
++  const rows = useMemo(() => {
++    const key = (a: LiveApp): string | number => {
++      switch (sort.col) {
++        case "status": return RANK[a.status] ?? 9;
++        case "name": return a.name.toLowerCase();
++        case "broker": return (byId.get(a.broker_id)?.name || "").toLowerCase();
++        case "last": return a.last_heartbeat_at ? Date.parse(a.last_heartbeat_at) : 0;
++        case "expected": return a.expected_interval_seconds;
++        case "monitoring": return a.monitoring;
++      }
++    };
++    return [...apps].sort((x, y) => {
++      const a = key(x), b = key(y);
++      const c = a < b ? -1 : a > b ? 1 : x.name.localeCompare(y.name);
++      return sort.asc ? c : -c;
++    });
++  }, [apps, sort, byId]);
++  const head = (col: Col, label: string, cls = "") => (
++    <th scope="col" className={`sticky top-0 z-10 bg-pm-surface2 px-3 py-2.5 text-left text-[12px] font-bold text-pm-muted ${cls}`}
++      aria-sort={sort.col === col ? (sort.asc ? "ascending" : "descending") : "none"}>
++      <button type="button" className="inline-flex items-center gap-1 hover:text-pm-text" onClick={() => setSort((s) => ({ col, asc: s.col === col ? !s.asc : true }))}>
++        {label}{sort.col === col && (sort.asc ? <ArrowUp className="h-3.5 w-3.5" /> : <ArrowDown className="h-3.5 w-3.5" />)}
++      </button>
++    </th>
++  );
++  return (
++    <div className="overflow-x-auto rounded-xl border border-pm-border" data-testid="app-grid">
++      <table className="w-full min-w-[760px] border-collapse text-[13px]">
++        <thead>
++          <tr>
++            {head("status", "Status", "w-[170px]")}
++            {head("name", "Application")}
++            {showBroker && head("broker", "Broker")}
++            {head("last", "Last heartbeat")}
++            <th scope="col" className="sticky top-0 z-10 bg-pm-surface2 px-3 py-2.5 text-left text-[12px] font-bold text-pm-muted">Time elapsed</th>
++            {head("expected", "Expected", "text-right")}
++            {head("monitoring", "Monitoring")}
++            <th className="sticky top-0 z-10 w-8 bg-pm-surface2" aria-label="Open" />
++          </tr>
++        </thead>
++        <tbody>
++          {rows.map((a) => <Row key={a.id} app={a} broker={byId.get(a.broker_id)} tz={tz} showBroker={showBroker} />)}
++        </tbody>
++      </table>
++    </div>
++  );
++}
++
++const Row = memo(function Row({ app, broker, tz, showBroker }: { app: LiveApp; broker?: LiveBroker; tz: string; showBroker?: boolean }) {
++  const nav = useNavigate();
++  const [label, pill, bar] = PILL[app.status] ?? PILL.UNKNOWN;
++  const href = `/broker/${encodeURIComponent(broker?.code || "")}/app/${app.id}`;
++  const monOk = app.monitoring === "Active";
++  return (
++    <tr data-testid={`app-row-${app.name}`} data-status={app.status} tabIndex={0} title="Open history"
++      onClick={() => nav(href)} onKeyDown={(e) => { if (e.key === "Enter") nav(href); }}
++      className="cursor-pointer border-t border-pm-border transition hover:bg-pm-surface2 focus:bg-pm-surface2 focus:outline-none">
++      <td className="relative px-3 py-2.5">
++        <span className={`absolute inset-y-0 left-0 w-1 ${bar}`} />
++        <span className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-md px-2 py-1 text-[11.5px] font-extrabold tracking-wide ${pill}`}>
++          <span className={`h-1.5 w-1.5 rounded-full ${bar}`} />{label}
++        </span>
++      </td>
++      <td className="px-3 py-2.5 font-semibold text-pm-text">{app.name}</td>
++      {showBroker && <td className="whitespace-nowrap px-3 py-2.5 text-pm-text">{broker?.name}</td>}
++      <td className="whitespace-nowrap px-3 py-2.5 tabular-nums text-pm-text">{app.last_heartbeat_at ? fmtStamp(app.last_heartbeat_at, tz) : <span className="text-pm-muted">never received</span>}</td>
++      <td className="whitespace-nowrap px-3 py-2.5 tabular-nums text-pm-text"><Elapsed since={app.last_heartbeat_at} warnAfter={app.timeout_seconds} /></td>
++      <td className="whitespace-nowrap px-3 py-2.5 text-right tabular-nums text-pm-text">{app.expected_interval_seconds} s</td>
++      <td className="whitespace-nowrap px-3 py-2.5 text-pm-text">
++        <span className={`mr-1.5 inline-block h-2 w-2 rounded-full align-middle ${monOk ? "bg-pm-ok" : app.status === "DISABLED" ? "bg-pm-unk" : "bg-amber-500"}`} />{app.monitoring}
++      </td>
++      <td className="px-2 text-pm-muted"><ChevronRight className="h-4 w-4" /></td>
++    </tr>
++  );
++});
+diff -ruN a/frontend/src/components/premium/BrokerTabs.tsx b/frontend/src/components/premium/BrokerTabs.tsx
+--- a/frontend/src/components/premium/BrokerTabs.tsx	1970-01-01 00:00:00.000000000 +0000
++++ b/frontend/src/components/premium/BrokerTabs.tsx	2026-11-18 11:28:36.020798304 +0000
+@@ -0,0 +1,19 @@
++import { NavLink } from "react-router-dom";
++import { Activity, Gauge } from "lucide-react";
++import { useAuth } from "@/contexts/AuthContext";
++import type { LiveBroker } from "@/live/types";
++
++/** Heartbeat | Server Health switch shown on a broker's pages. */
++export function BrokerTabs({ broker }: { broker: LiveBroker }) {
++  const { can } = useAuth();
++  if (!(broker.servers ?? 0) && !can("settings.manage")) return null;
++  const base = `/broker/${encodeURIComponent(broker.code)}`;
++  const cls = ({ isActive }: { isActive: boolean }) =>
++    `flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[13px] font-semibold transition ${isActive ? "bg-pm-surface text-pm-text shadow-sm" : "text-pm-muted hover:text-pm-text"}`;
++  return (
++    <nav className="flex rounded-xl bg-pm-surface2 p-1" aria-label="Broker views">
++      <NavLink to={base} end className={cls} data-testid="tab-heartbeat"><Activity className="h-4 w-4" />Heartbeat</NavLink>
++      <NavLink to={`${base}/servers`} className={cls} data-testid="tab-servers"><Gauge className="h-4 w-4" />Server Health</NavLink>
++    </nav>
++  );
++}
+diff -ruN a/frontend/src/components/premium/LineChart.tsx b/frontend/src/components/premium/LineChart.tsx
+--- a/frontend/src/components/premium/LineChart.tsx	1970-01-01 00:00:00.000000000 +0000
++++ b/frontend/src/components/premium/LineChart.tsx	2026-11-18 11:28:36.020806450 +0000
+@@ -0,0 +1,101 @@
++import { useEffect, useMemo, useRef, useState } from "react";
++
++export interface Series { name: string; cls: string; points: [number, number | null][] }
++
++function useWidth<T extends HTMLElement>() {
++  const ref = useRef<T>(null);
++  const [w, setW] = useState(600);
++  useEffect(() => {
++    if (!ref.current) return;
++    const ro = new ResizeObserver((e) => setW(Math.max(200, Math.round(e[0].contentRect.width))));
++    ro.observe(ref.current);
++    return () => ro.disconnect();
++  }, []);
++  return [ref, w] as const;
++}
++
++const timeFmt = new Map<string, Intl.DateTimeFormat>();
++function fmtTime(t: number, tz: string, withDay: boolean) {
++  const k = tz + withDay;
++  if (!timeFmt.has(k)) timeFmt.set(k, new Intl.DateTimeFormat("en-IN", { timeZone: tz, hour: "2-digit", minute: "2-digit", hour12: false, ...(withDay ? { day: "numeric", month: "short" } : {}) }));
++  return timeFmt.get(k)!.format(new Date(t * 1000));
++}
++function niceMax(v: number) {
++  if (v <= 0) return 1;
++  const p = 10 ** Math.floor(Math.log10(v));
++  return [1, 2, 2.5, 5, 10].map((m) => m * p).find((m) => m >= v)!;
++}
++
++/** Time-series line chart (SVG): y grid, time axis in the display time zone, hover read-out. */
++export function LineChart({ series, fmt, tipFmt, max, tz, height = 150, label }: {
++  series: Series[]; fmt: (v: number) => string; tipFmt?: (v: number) => string; max?: number; tz: string; height?: number; label: string;
++}) {
++  const [ref, W] = useWidth<HTMLDivElement>();
++  const [hover, setHover] = useState<number | null>(null);
++  const all = series.flatMap((s) => s.points);
++  const t0 = Math.min(...all.map((p) => p[0])), t1 = Math.max(...all.map((p) => p[0]));
++  const vmax = useMemo(() => max ?? niceMax(Math.max(0, ...all.map((p) => p[1] ?? 0)) * 1.1), [all, max]);
++  // left margin fits the longest y label
++  const PL = 12 + 6.4 * Math.max(...[0, 0.25, 0.5, 0.75, 1].map((f) => fmt(f * vmax).length)), PR = 8, PT = 8, PB = 22;
++  const x = (t: number) => PL + ((t - t0) / Math.max(1, t1 - t0)) * (W - PL - PR);
++  const y = (v: number) => PT + (1 - Math.min(1, Math.max(0, v / vmax))) * (height - PT - PB);
++  const longSpan = t1 - t0 > 86400 * 1.5;
++  if (!all.length) return <div className="flex items-center justify-center text-[12.5px] text-pm-muted" style={{ height }} ref={ref}>No data in this period</div>;
++  const ticks = [0, 0.25, 0.5, 0.75, 1].map((f) => f * vmax);
++  const xt = Array.from({ length: 5 }, (_, i) => t0 + (i / 4) * (t1 - t0));
++  const ref0 = series[0]?.points ?? [];
++  const idx = hover === null ? null : ref0.reduce((best, p, i) => (Math.abs(x(p[0]) - hover) < Math.abs(x(ref0[best][0]) - hover) ? i : best), 0);
++  const path = (pts: [number, number | null][]) => {
++    let d = "", pen = false;
++    for (const [t, v] of pts) {
++      if (v === null) { pen = false; continue; }
++      d += `${pen ? "L" : "M"}${x(t).toFixed(1)},${y(v).toFixed(1)}`; pen = true;
++    }
++    return d;
++  };
++  return (
++    <div ref={ref} className="relative select-none" role="img" aria-label={label}
++      onMouseMove={(e) => setHover(e.clientX - e.currentTarget.getBoundingClientRect().left)} onMouseLeave={() => setHover(null)}>
++      <svg width={W} height={height} className="block">
++        {ticks.map((v) => (
++          <g key={v}>
++            <line x1={PL} x2={W - PR} y1={y(v)} y2={y(v)} className="stroke-pm-border" strokeDasharray={v ? "3 4" : undefined} />
++            <text x={PL - 6} y={y(v) + 3.5} textAnchor="end" className="fill-pm-muted text-[10.5px] tabular-nums">{fmt(v)}</text>
++          </g>
++        ))}
++        {xt.map((t, i) => (
++          <text key={i} x={x(t)} y={height - 6} textAnchor={i === 0 ? "start" : i === 4 ? "end" : "middle"} className="fill-pm-muted text-[10.5px]">{fmtTime(t, tz, longSpan)}</text>
++        ))}
++        {series.map((s) => (
++          <g key={s.name} className={s.cls}>
++            <path d={path(s.points)} fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinejoin="round" />
++          </g>
++        ))}
++        {idx !== null && ref0[idx] && (
++          <g>
++            <line x1={x(ref0[idx][0])} x2={x(ref0[idx][0])} y1={PT} y2={height - PB} className="stroke-pm-muted" strokeDasharray="2 3" />
++            {series.map((s) => s.points[idx]?.[1] != null && (
++              <circle key={s.name} cx={x(s.points[idx][0])} cy={y(s.points[idx][1]!)} r={3.5} className={`${s.cls} fill-current`} />
++            ))}
++          </g>
++        )}
++      </svg>
++      {idx !== null && ref0[idx] && (
++        <div className="pointer-events-none absolute top-1 z-10 rounded-lg border border-pm-border bg-pm-surface px-2.5 py-1.5 text-[11.5px] shadow-lg"
++          style={{ left: Math.min(W - 150, Math.max(PL, x(ref0[idx][0]) + 10)) }}>
++          <div className="mb-0.5 font-semibold text-pm-text">{fmtTime(ref0[idx][0], tz, true)}</div>
++          {series.map((s) => (
++            <div key={s.name} className="flex items-center gap-1.5 tabular-nums text-pm-text">
++              <span className={`h-2 w-2 rounded-full bg-current ${s.cls}`} />{s.name}: <b>{s.points[idx]?.[1] == null ? "—" : (tipFmt ?? fmt)(s.points[idx][1]!)}</b>
++            </div>
++          ))}
++        </div>
++      )}
++      {series.length > 1 && (
++        <div className="mt-1 flex gap-4 text-[11.5px] text-pm-muted" style={{ paddingLeft: PL }}>
++          {series.map((s) => <span key={s.name} className="flex items-center gap-1.5"><span className={`h-2 w-3 rounded-sm bg-current ${s.cls}`} />{s.name}</span>)}
++        </div>
++      )}
++    </div>
++  );
++}
+diff -ruN a/frontend/src/components/premium/StatTile.tsx b/frontend/src/components/premium/StatTile.tsx
+--- a/frontend/src/components/premium/StatTile.tsx	2026-11-18 11:28:36.018985299 +0000
++++ b/frontend/src/components/premium/StatTile.tsx	2026-11-18 11:28:36.020782448 +0000
+@@ -1,22 +1,35 @@
+ import { memo, type ReactNode } from "react";
+ 
+ const TONES = {
+-  accent: { ic: "bg-pm-accentbg text-pm-accent", val: "text-pm-text" },
+-  ok: { ic: "bg-pm-okbg text-pm-ok", val: "text-pm-ok" },
+-  bad: { ic: "bg-pm-badbg text-pm-bad", val: "text-pm-bad" },
+-  unk: { ic: "bg-pm-unkbg text-pm-unk", val: "text-pm-text" },
++  accent: { ic: "bg-pm-accentbg text-pm-accent", val: "text-pm-text", ring: "ring-pm-accent" },
++  ok: { ic: "bg-pm-okbg text-pm-ok", val: "text-pm-ok", ring: "ring-pm-ok" },
++  bad: { ic: "bg-pm-badbg text-pm-bad", val: "text-pm-bad", ring: "ring-pm-bad" },
++  unk: { ic: "bg-pm-unkbg text-pm-unk", val: "text-pm-text", ring: "ring-pm-unk" },
+ };
+ 
+-export const StatTile = memo(function StatTile({ icon, value, label, tone = "accent" }: { icon: ReactNode; value: ReactNode; label: string; tone?: keyof typeof TONES }) {
++/** Summary box. With onClick it becomes a filter button (active = currently filtered by it). */
++export const StatTile = memo(function StatTile({ icon, value, label, tone = "accent", onClick, active, hint }: {
++  icon: ReactNode; value: ReactNode; label: string; tone?: keyof typeof TONES;
++  onClick?: () => void; active?: boolean; hint?: string;
++}) {
+   const t = TONES[tone];
+-  return (
+-    <div className="pm-card relative flex items-center gap-3 overflow-hidden p-4 sm:gap-4 sm:p-5" data-testid={`tile-${label}`}>
++  const body = (
++    <>
+       <div className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl sm:h-14 sm:w-14 [&>svg]:h-6 [&>svg]:w-6 sm:[&>svg]:h-7 sm:[&>svg]:w-7 ${t.ic}`}>{icon}</div>
+       <div className="min-w-0">
+         <div className={`text-[24px] font-extrabold leading-none tabular-nums sm:text-[30px] ${t.val}`}>{value}</div>
+         <div className="mt-1.5 text-[12.5px] font-medium leading-tight text-pm-muted sm:text-[13.5px]">{label}</div>
+       </div>
+       <div className="pointer-events-none absolute -bottom-10 -right-10 h-28 w-28 rounded-full border border-pm-border opacity-60" />
+-    </div>
++      {active && <span className={`absolute right-3 top-3 rounded-md px-1.5 py-0.5 text-[10.5px] font-bold uppercase tracking-wide ${t.ic}`}>Filtered</span>}
++    </>
++  );
++  const base = "pm-card relative flex items-center gap-3 overflow-hidden p-4 sm:gap-4 sm:p-5";
++  if (!onClick) return <div className={base} data-testid={`tile-${label}`}>{body}</div>;
++  return (
++    <button type="button" onClick={onClick} aria-pressed={!!active} title={hint ?? `Show ${label}`} data-testid={`tile-${label}`}
++      className={`${base} pm-card-hover w-full cursor-pointer text-left transition focus:outline-none focus-visible:ring-2 ${t.ring} ${active ? `ring-2 ${t.ring}` : ""}`}>
++      {body}
++    </button>
+   );
+ });
+diff -ruN a/frontend/src/components/premium/ViewToggle.tsx b/frontend/src/components/premium/ViewToggle.tsx
+--- a/frontend/src/components/premium/ViewToggle.tsx	1970-01-01 00:00:00.000000000 +0000
++++ b/frontend/src/components/premium/ViewToggle.tsx	2026-11-18 11:28:36.020827294 +0000
+@@ -0,0 +1,26 @@
++import { LayoutGrid, Rows3 } from "lucide-react";
++
++export type ViewMode = "cards" | "list";
++
++const KEY = "pm.view";
++export function loadView(): ViewMode {
++  try { return localStorage.getItem(KEY) === "list" ? "list" : "cards"; } catch { return "cards"; }
++}
++export function saveView(v: ViewMode) {
++  try { localStorage.setItem(KEY, v); } catch { /* private window: not remembered */ }
++}
++
++/** Cards / List switch. The choice is remembered in this browser. */
++export function ViewToggle({ view, onView }: { view: ViewMode; onView: (v: ViewMode) => void }) {
++  const opt = (v: ViewMode, label: string, Icon: typeof Rows3) => (
++    <button type="button" onClick={() => { saveView(v); onView(v); }} aria-pressed={view === v} data-testid={`view-${v}`}
++      className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12.5px] font-semibold transition ${view === v ? "bg-pm-surface text-pm-text shadow-sm" : "text-pm-muted hover:text-pm-text"}`}>
++      <Icon className="h-4 w-4" />{label}
++    </button>
++  );
++  return (
++    <div className="flex rounded-xl bg-pm-surface2 p-1" role="group" aria-label="View">
++      {opt("cards", "Cards", LayoutGrid)}{opt("list", "List", Rows3)}
++    </div>
++  );
++}
+diff -ruN a/frontend/src/layouts/PremiumLayout.tsx b/frontend/src/layouts/PremiumLayout.tsx
+--- a/frontend/src/layouts/PremiumLayout.tsx	2026-11-18 11:28:36.019025086 +0000
++++ b/frontend/src/layouts/PremiumLayout.tsx	2026-11-18 11:28:36.020857886 +0000
+@@ -1,6 +1,6 @@
+ import { useMemo, useState, type ReactNode } from "react";
+-import { NavLink, Outlet, useOutletContext } from "react-router-dom";
+-import { Building2, Cpu, Users, Database, LayoutGrid, LogOut, Menu, Moon, RefreshCw, Settings, Sun, WifiOff, X } from "lucide-react";
++import { NavLink, Outlet, useLocation, useOutletContext } from "react-router-dom";
++import { Activity, Building2, Cpu, Gauge, Users, Database, LayoutGrid, LogOut, Menu, Moon, RefreshCw, Settings, Sun, WifiOff, X } from "lucide-react";
+ import { Logo } from "@/components/premium/Logo";
+ import { useAuth } from "@/contexts/AuthContext";
+ import { useTheme } from "@/contexts/ThemeContext";
+@@ -48,6 +48,9 @@
+     connection, error, reconnect,
+   }), [snapshot, tz, connection, error, reconnect]);
+   const { brokers, esStatus } = live;
++  const { pathname } = useLocation();
++  const subCls = ({ isActive }: { isActive: boolean }) =>
++    `flex items-center gap-2 rounded-lg py-1.5 pl-3 pr-2 text-[13px] font-medium transition ${isActive ? "bg-pm-surface2 text-pm-text" : "text-pm-muted hover:text-pm-text"}`;
+ 
+   const navCls = ({ isActive }: { isActive: boolean }) =>
+     `group flex items-center gap-2.5 rounded-xl px-3 py-2 text-[13.5px] font-medium transition ${isActive ? "bg-pm-accentbg text-pm-accent" : "text-pm-muted hover:bg-pm-surface2 hover:text-pm-text"}`;
+@@ -58,20 +61,36 @@
+         <Logo className="flex-1" />
+         <button className="rounded-lg p-1 text-pm-muted lg:hidden" onClick={() => setMenuOpen(false)} aria-label="Close menu"><X className="h-5 w-5" /></button>
+       </div>
+-      <div className="px-5 pb-3 pt-1.5 text-[10.5px] font-bold uppercase tracking-[.18em] text-pm-muted">Heartbeat Monitor</div>
++      <div className="px-5 pb-3 pt-1.5 text-[10.5px] font-bold uppercase tracking-[.18em] text-pm-muted">Heartbeat & Server Health</div>
+       <nav className="flex-1 overflow-y-auto px-3">
+         <NavLink to="/" end className={navCls} onClick={() => setMenuOpen(false)}><LayoutGrid className="h-[18px] w-[18px]" />Overview</NavLink>
+         <div className="mb-1.5 mt-5 flex items-center justify-between px-3 text-[10.5px] font-bold uppercase tracking-[.16em] text-pm-muted">
+           <span>Brokers</span><span className="rounded-md bg-pm-surface2 px-1.5 py-0.5 text-[10.5px]">{brokers.length}</span>
+         </div>
+-        {brokers.map((b) => (
+-          <NavLink key={b.id} to={`/broker/${encodeURIComponent(b.code)}`} className={navCls} onClick={() => setMenuOpen(false)}>
+-            <Building2 className="h-[18px] w-[18px] shrink-0" />
+-            <span className="flex-1 truncate">{b.name}</span>
+-            {!!b.down && <span className="rounded-md bg-pm-badbg px-1.5 text-[11px] font-bold text-pm-bad">{b.down}</span>}
+-            <span className={`h-2 w-2 shrink-0 rounded-full ${b.down ? "bg-pm-bad" : b.up ? "bg-pm-ok" : "bg-pm-unk"}`} title={b.down ? `${b.down} down` : b.up ? "all running" : "awaiting heartbeats"} />
+-          </NavLink>
+-        ))}
++        {brokers.map((b) => {
++          const base = `/broker/${encodeURIComponent(b.code)}`;
++          const open = pathname === base || pathname.startsWith(base + "/");
++          const health = (b.servers ?? 0) > 0 || can("settings.manage");
++          return (
++            <div key={b.id}>
++              <NavLink to={base} className={navCls} onClick={() => setMenuOpen(false)} data-testid={`nav-${b.code}`}>
++                <Building2 className="h-[18px] w-[18px] shrink-0" />
++                <span className="flex-1 truncate">{b.name}</span>
++                {!!b.down && <span className="rounded-md bg-pm-badbg px-1.5 text-[11px] font-bold text-pm-bad">{b.down}</span>}
++                <span className={`h-2 w-2 shrink-0 rounded-full ${b.down ? "bg-pm-bad" : b.up ? "bg-pm-ok" : "bg-pm-unk"}`} title={b.down ? `${b.down} down` : b.up ? "all running" : "awaiting heartbeats"} />
++              </NavLink>
++              {open && health && (
++                <div className="mb-1 ml-[22px] mt-0.5 space-y-0.5 border-l border-pm-border pl-2.5">
++                  <NavLink to={base} end className={subCls} onClick={() => setMenuOpen(false)} data-testid={`nav-${b.code}-heartbeat`}><Activity className="h-4 w-4" />Heartbeat</NavLink>
++                  <NavLink to={`${base}/servers`} className={subCls} onClick={() => setMenuOpen(false)} data-testid={`nav-${b.code}-servers`}>
++                    <Gauge className="h-4 w-4" /><span className="flex-1">Server Health</span>
++                    {!!b.servers && <span className="rounded-md bg-pm-surface2 px-1.5 text-[11px] font-bold text-pm-muted">{b.servers}</span>}
++                  </NavLink>
++                </div>
++              )}
++            </div>
++          );
++        })}
+         {!brokers.length && <div className="px-3 py-2 text-[12.5px] text-pm-muted">{live.ready ? "Brokers appear here automatically when their logs are discovered." : "Loading…"}</div>}
+         <div className="mb-1.5 mt-5 px-3 text-[10.5px] font-bold uppercase tracking-[.16em] text-pm-muted">Status & Access</div>
+         <div className="flex items-center gap-2.5 rounded-xl px-3 py-2 text-[13.5px] text-pm-muted">
+diff -ruN a/frontend/src/live/types.ts b/frontend/src/live/types.ts
+--- a/frontend/src/live/types.ts	2026-11-18 11:28:36.019285521 +0000
++++ b/frontend/src/live/types.ts	2026-11-18 11:28:36.021135843 +0000
+@@ -27,6 +27,7 @@
+   unknown: number;
+   disabled: number;
+   last_activity_at: string | null;
++  servers?: number;
+ }
+ 
+ export interface LiveSnapshot {
+diff -ruN a/frontend/src/pages/AllBrokersPage.tsx b/frontend/src/pages/AllBrokersPage.tsx
+--- a/frontend/src/pages/AllBrokersPage.tsx	2026-11-18 11:28:36.019097835 +0000
++++ b/frontend/src/pages/AllBrokersPage.tsx	2026-11-18 11:28:36.020951139 +0000
+@@ -1,8 +1,11 @@
+ import { memo, useMemo, useState } from "react";
+-import { Link } from "react-router-dom";
++import { Link, useSearchParams } from "react-router-dom";
+ import { AlertTriangle, ArrowRight, Boxes, Building2, CheckCircle2, Clock, HelpCircle, Radar } from "lucide-react";
+ import { StatTile } from "@/components/premium/StatTile";
+ import { FilterBar, type StatusFilter } from "@/components/premium/FilterBar";
++import { AppGrid } from "@/components/premium/AppGrid";
++import { ViewToggle, loadView, type ViewMode } from "@/components/premium/ViewToggle";
++import { AppCard, ICONS } from "@/pages/BrokerDashboardPage";
+ import { useLive } from "@/layouts/PremiumLayout";
+ import { Elapsed, fmtStamp } from "@/live/time";
+ import type { LiveBroker } from "@/live/types";
+@@ -21,7 +24,14 @@
+ export default function AllBrokersPage() {
+   const { ready, apps, brokers, pendingUnresolved, defaults, tz } = useLive();
+   const [query, setQuery] = useState("");
+-  const [status, setStatus] = useState<StatusFilter>("ALL");
++  const [params, setParams] = useSearchParams();
++  const showApps = params.get("show") === "apps";
++  const status = (["UP", "DOWN", "UNKNOWN"].includes(params.get("status") || "") ? params.get("status") : "ALL") as StatusFilter;
++  const setStatus = (s: StatusFilter) => setParams((p) => { const n = new URLSearchParams(p); if (s === "ALL") n.delete("status"); else n.set("status", s); return n; }, { replace: true });
++  /** Top boxes: Total Brokers -> broker cards; Total Applications / UP / DOWN -> every application, filtered. */
++  const openApps = (s: StatusFilter) => { setQuery(""); setParams(s === "ALL" ? { show: "apps" } : { show: "apps", status: s }); };
++  const openBrokers = () => { setQuery(""); setParams({}); };
++  const [view, setView] = useState<ViewMode>(loadView);
+   const totals = useMemo(() => ({
+     up: apps.filter((a) => a.status === "UP").length,
+     down: apps.filter((a) => a.status === "DOWN").length,
+@@ -45,11 +55,11 @@
+         </p>
+       </div>
+       <div className={`mb-8 grid grid-cols-2 gap-3 sm:gap-4 md:grid-cols-3 ${totals.unknown ? "xl:grid-cols-5" : "xl:grid-cols-4"}`}>
+-        <StatTile icon={<Building2 className="h-7 w-7" />} value={ready ? brokers.length : "—"} label="Total Brokers" />
+-        <StatTile icon={<Boxes className="h-7 w-7" />} value={ready ? apps.length : "—"} label="Total Applications" />
+-        <StatTile icon={<CheckCircle2 className="h-7 w-7" />} value={ready ? totals.up : "—"} label="UP" tone="ok" />
+-        <StatTile icon={<AlertTriangle className="h-7 w-7" />} value={ready ? totals.down : "—"} label="DOWN" tone={totals.down ? "bad" : "unk"} />
+-        {!!totals.unknown && <StatTile icon={<HelpCircle className="h-7 w-7" />} value={totals.unknown} label="UNKNOWN" tone="unk" />}
++        <StatTile icon={<Building2 className="h-7 w-7" />} value={ready ? brokers.length : "—"} label="Total Brokers" onClick={openBrokers} active={!showApps && status === "ALL" && !!brokers.length} hint="Show broker cards" />
++        <StatTile icon={<Boxes className="h-7 w-7" />} value={ready ? apps.length : "—"} label="Total Applications" onClick={() => openApps("ALL")} active={showApps && status === "ALL"} hint="Show every application of every broker" />
++        <StatTile icon={<CheckCircle2 className="h-7 w-7" />} value={ready ? totals.up : "—"} label="UP" tone="ok" onClick={() => openApps("UP")} active={showApps && status === "UP"} hint="Show all UP applications" />
++        <StatTile icon={<AlertTriangle className="h-7 w-7" />} value={ready ? totals.down : "—"} label="DOWN" tone={totals.down ? "bad" : "unk"} onClick={() => openApps("DOWN")} active={showApps && status === "DOWN"} hint="Show all DOWN applications" />
++        {!!totals.unknown && <StatTile icon={<HelpCircle className="h-7 w-7" />} value={totals.unknown} label="UNKNOWN" tone="unk" onClick={() => openApps("UNKNOWN")} active={showApps && status === "UNKNOWN"} />}
+       </div>
+ 
+       {!ready ? <SkeletonCards /> : !brokers.length ? (
+@@ -59,6 +69,8 @@
+           <p className="mt-1 max-w-md text-[13.5px] text-pm-muted">As soon as a broker's logs arrive in Elasticsearch, it is registered here with its applications and gets its own dashboard.</p>
+           {!!pendingUnresolved && <Link to="/unresolved" className="mt-4 text-[13.5px] font-semibold text-pm-accent">{pendingUnresolved} unresolved log source(s) need a broker →</Link>}
+         </div>
++      ) : showApps ? (
++        <AllApps status={status} setStatus={setStatus} query={query} setQuery={setQuery} view={view} setView={setView} onBack={openBrokers} />
+       ) : (
+         <>
+           <div className="mb-5"><FilterBar query={query} onQuery={setQuery} status={status} onStatus={setStatus} counts={counts} placeholder="Search brokers or applications" /></div>
+@@ -117,3 +129,48 @@
+     </div>
+   );
+ }
++
++function AllApps({ status, setStatus, query, setQuery, view, setView, onBack }: {
++  status: StatusFilter; setStatus: (s: StatusFilter) => void; query: string; setQuery: (q: string) => void;
++  view: ViewMode; setView: (v: ViewMode) => void; onBack: () => void;
++}) {
++  const { apps, brokers, tz } = useLive();
++  const byId = useMemo(() => new Map(brokers.map((b) => [b.id, b])), [brokers]);
++  const q = query.trim().toLowerCase();
++  const shown = useMemo(() => apps.filter((a) => (status === "ALL" || a.status === status) && (!q || a.name.toLowerCase().includes(q)
++    || (byId.get(a.broker_id)?.name || "").toLowerCase().includes(q))), [apps, status, q, byId]);
++  const counts = {
++    ALL: apps.length, UP: apps.filter((a) => a.status === "UP").length, DOWN: apps.filter((a) => a.status === "DOWN").length,
++    UNKNOWN: apps.filter((a) => a.status === "UNKNOWN").length,
++  };
++  const title = status === "ALL" ? "All applications" : `${status} applications`;
++  return (
++    <section className="pm-card p-4 sm:p-6" data-testid="all-apps">
++      <div className="mb-5 flex flex-col gap-4">
++        <div className="flex flex-wrap items-center justify-between gap-2">
++          <div>
++            <h2 className="text-[18px] font-bold text-pm-text sm:text-[20px]">{title} <span className="text-pm-muted">· {shown.length}</span></h2>
++            <p className="text-[13px] text-pm-muted">Across every broker you can see. Click an application for its history.</p>
++          </div>
++          <button onClick={onBack} className="text-[13px] font-semibold text-pm-accent hover:underline">← Back to brokers</button>
++        </div>
++        <div className="flex flex-wrap items-center justify-between gap-3">
++          <FilterBar query={query} onQuery={setQuery} status={status} onStatus={setStatus} counts={counts} placeholder="Search applications or brokers" />
++          <ViewToggle view={view} onView={setView} />
++        </div>
++      </div>
++      {!shown.length ? (
++        <div className="py-10 text-center text-pm-muted">No applications match these filters. <button className="font-semibold text-pm-accent" onClick={() => { setQuery(""); setStatus("ALL"); }}>Clear filters</button></div>
++      ) : view === "list" ? (
++        <AppGrid apps={shown} brokers={brokers} tz={tz} showBroker />
++      ) : (
++        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 min-[1360px]:grid-cols-4">
++          {shown.map((a) => {
++            const b = byId.get(a.broker_id);
++            return <AppCard key={a.id} app={a} tz={tz} code={b?.code || ""} icon={ICONS[a.id % ICONS.length]} sub={b?.name} />;
++          })}
++        </div>
++      )}
++    </section>
++  );
++}
+diff -ruN a/frontend/src/pages/BrokerDashboardPage.tsx b/frontend/src/pages/BrokerDashboardPage.tsx
+--- a/frontend/src/pages/BrokerDashboardPage.tsx	2026-11-18 11:28:36.019150694 +0000
++++ b/frontend/src/pages/BrokerDashboardPage.tsx	2026-11-18 11:28:36.020971453 +0000
+@@ -1,19 +1,28 @@
+-import { memo, useMemo, useState } from "react";
++import { memo, useMemo, useRef, useState } from "react";
+ import { Link, useParams } from "react-router-dom";
+ import { Activity, AlertTriangle, Boxes, Check, CheckCircle2, Clock, Cpu, Database, Heart, HelpCircle, Hexagon, List, Repeat, Server, Zap } from "lucide-react";
+ import { StatTile } from "@/components/premium/StatTile";
+ import { FilterBar, type StatusFilter } from "@/components/premium/FilterBar";
++import { AppGrid } from "@/components/premium/AppGrid";
++import { BrokerTabs } from "@/components/premium/BrokerTabs";
++import { ViewToggle, loadView, type ViewMode } from "@/components/premium/ViewToggle";
+ import { useLive } from "@/layouts/PremiumLayout";
+ import { Elapsed, fmtStamp } from "@/live/time";
+ import type { LiveApp } from "@/live/types";
+ 
+-const ICONS = [List, Repeat, Database, Cpu, Hexagon, Server, Zap, Activity];
++export const ICONS = [List, Repeat, Database, Cpu, Hexagon, Server, Zap, Activity];
+ 
+ export default function BrokerDashboardPage() {
+   const { code = "" } = useParams();
+   const { ready, apps, brokers, tz, defaults } = useLive();
+   const [query, setQuery] = useState("");
+   const [status, setStatus] = useState<StatusFilter>("ALL");
++  const [view, setView] = useState<ViewMode>(loadView);
++  const listRef = useRef<HTMLElement>(null);
++  const pick = (s: StatusFilter) => {
++    setStatus((cur) => (cur === s ? "ALL" : s));
++    listRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
++  };
+   const b = brokers.find((x) => x.code === decodeURIComponent(code));
+   const mine = useMemo(() => (b ? apps.filter((a) => a.broker_id === b.id) : []), [apps, b]);
+   const q = query.trim().toLowerCase();
+@@ -35,17 +44,20 @@
+     <div className="mx-auto max-w-[1400px]">
+       <div className="mb-6">
+         <div className="mb-1 text-[12.5px] text-pm-muted"><Link to="/" className="hover:text-pm-accent">Overview</Link> / {b.name}</div>
+-        <h1 className="text-[24px] font-extrabold tracking-tight text-pm-text sm:text-[26px]">{b.name} Monitoring <span className="font-medium text-pm-accent">/ Heartbeat Status</span></h1>
++        <div className="flex flex-wrap items-end justify-between gap-3">
++          <h1 className="text-[24px] font-extrabold tracking-tight text-pm-text sm:text-[26px]">{b.name} Monitoring <span className="font-medium text-pm-accent">/ Heartbeat Status</span></h1>
++          <BrokerTabs broker={b} />
++        </div>
+       </div>
+       <div className={`mb-7 grid grid-cols-2 gap-3 sm:gap-4 md:grid-cols-3 ${b.unknown ? "xl:grid-cols-5" : "xl:grid-cols-4"}`}>
+-        <StatTile icon={<Boxes />} value={b.total} label="Total Applications" />
+-        <StatTile icon={<CheckCircle2 />} value={b.up} label="UP" tone="ok" />
+-        <StatTile icon={<AlertTriangle />} value={b.down} label="DOWN" tone={b.down ? "bad" : "unk"} />
+-        {!!b.unknown && <StatTile icon={<HelpCircle />} value={b.unknown} label="UNKNOWN" tone="unk" />}
++        <StatTile icon={<Boxes />} value={b.total} label="Total Applications" onClick={() => { setStatus("ALL"); setQuery(""); }} hint="Show all applications" />
++        <StatTile icon={<CheckCircle2 />} value={b.up} label="UP" tone="ok" onClick={() => pick("UP")} active={status === "UP"} hint="Show only UP applications" />
++        <StatTile icon={<AlertTriangle />} value={b.down} label="DOWN" tone={b.down ? "bad" : "unk"} onClick={() => pick("DOWN")} active={status === "DOWN"} hint="Show only DOWN applications" />
++        {!!b.unknown && <StatTile icon={<HelpCircle />} value={b.unknown} label="UNKNOWN" tone="unk" onClick={() => pick("UNKNOWN")} active={status === "UNKNOWN"} />}
+         <StatTile icon={<Clock />} value={<span className="text-[17px] sm:text-[19px]"><Elapsed since={b.last_activity_at} /></span>} label="Last heartbeat" />
+       </div>
+ 
+-      <section className="pm-card p-4 sm:p-6">
++      <section ref={listRef} className="pm-card scroll-mt-4 p-4 sm:p-6">
+         <div className="mb-5 flex flex-col gap-4">
+           <div className="flex items-center gap-3">
+             <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-pm-okbg text-pm-ok"><Heart className="h-6 w-6" /></div>
+@@ -54,10 +66,15 @@
+               <p className="text-[13px] text-pm-accent">A heartbeat is expected every {expected} seconds; DOWN after {defaults?.timeout_seconds ?? 30} s without one. Updates arrive live — no refresh needed.</p>
+             </div>
+           </div>
+-          <FilterBar query={query} onQuery={setQuery} status={status} onStatus={setStatus} counts={counts} placeholder="Search applications or hosts" />
++          <div className="flex flex-wrap items-center justify-between gap-3">
++            <FilterBar query={query} onQuery={setQuery} status={status} onStatus={setStatus} counts={counts} placeholder="Search applications or hosts" />
++            <ViewToggle view={view} onView={setView} />
++          </div>
+         </div>
+         {!mine.length ? (
+           <div className="py-12 text-center text-pm-muted">No applications have been discovered for this broker yet. They appear here automatically.</div>
++        ) : view === "list" ? (
++          !!shown.length && <AppGrid apps={shown} brokers={brokers} tz={tz} />
+         ) : (
+           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 min-[1360px]:grid-cols-4">
+             {shown.map((a) => <AppCard key={a.id} app={a} tz={tz} code={b.code} icon={ICONS[a.id % ICONS.length]} />)}
+@@ -85,7 +102,7 @@
+   return parts.map((p, i) => <span key={i}>{p}{i < parts.length - 1 && <>_<wbr /></>}</span>);
+ }
+ 
+-const AppCard = memo(function AppCard({ app, tz, code, icon: Icon }: { app: LiveApp; tz: string; code: string; icon: typeof List }) {
++export const AppCard = memo(function AppCard({ app, tz, code, icon: Icon, sub }: { app: LiveApp; tz: string; code: string; icon: typeof List; sub?: string }) {
+   const s = app.status;
+   const tone = TONE[s];
+   const monOk = app.monitoring === "Active";
+@@ -96,7 +113,8 @@
+       <div className="mb-4 flex items-center gap-3">
+         <div className={`flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl ${tone.ic}`}><Icon className="h-6 w-6" /></div>
+         <div className="min-w-0">
+-          <div className="text-[15px] font-bold leading-tight text-pm-text" title={app.name}>{breakable(app.name)}</div>
++          <div className="text-[15px] font-bold leading-tight text-pm-text [overflow-wrap:anywhere]" title={app.name}>{breakable(app.name)}</div>
++          {sub && <div className="mt-0.5 truncate text-[12px] font-semibold text-pm-accent">{sub}</div>}
+           {app.host && <div className="mt-0.5 truncate font-mono text-[11.5px] text-pm-muted">{app.host}</div>}
+         </div>
+       </div>
+diff -ruN a/frontend/src/pages/premium/ServerHealthPage.tsx b/frontend/src/pages/premium/ServerHealthPage.tsx
+--- a/frontend/src/pages/premium/ServerHealthPage.tsx	1970-01-01 00:00:00.000000000 +0000
++++ b/frontend/src/pages/premium/ServerHealthPage.tsx	2026-11-18 11:28:36.020925061 +0000
+@@ -0,0 +1,301 @@
++import { memo, useEffect, useRef, useState } from "react";
++import { Link, useParams } from "react-router-dom";
++import { AlertTriangle, ArrowDown, ArrowUp, Check, CheckCircle2, ChevronDown, ChevronsDownUp, ChevronsUpDown, Clock, Pencil, X, Cpu, Gauge, HardDrive, Loader2, MemoryStick, Network, Server, ServerCog } from "lucide-react";
++import { StatTile } from "@/components/premium/StatTile";
++import { BrokerTabs } from "@/components/premium/BrokerTabs";
++import { LineChart } from "@/components/premium/LineChart";
++import { useFetch } from "@/hooks/useApi";
++import { useAction } from "@/hooks/useAction";
++import { api } from "@/api/client";
++import { useAuth } from "@/contexts/AuthContext";
++import { useLive } from "@/layouts/PremiumLayout";
++import { fmtStamp } from "@/live/time";
++
++type Pt = [number, number | null];
++interface Disk { name: string; size_bytes: number; free_bytes: number | null; used_bytes: number | null; used_pct: number | null; busy_pct: number | null }
++interface ServerData {
++  id: string; kind: "windows" | "linux"; name: string; host_name: string | null; os: string | null; up: boolean;
++  cpu_pct: number | null; cores: number | null; cpu_user_pct: number | null; cpu_system_pct: number | null;
++  queue: number | null; queue_label: string;
++  memory: { total_bytes: number | null; used_bytes: number | null; available_bytes: number | null; cached_bytes: number | null; used_pct: number | null };
++  swap: { label: string; total_bytes: number | null; used_bytes: number | null; used_pct: number | null };
++  storage: { total_bytes: number | null; free_bytes: number | null; used_bytes: number | null; used_pct: number | null };
++  disks: Disk[]; disk_busy_pct: number | null; iops: { read: number | null; write: number | null };
++  network: { in_bytes_per_s: number | null; out_bytes_per_s: number | null };
++  disk_io: { read_bytes_per_s: number | null; write_bytes_per_s: number | null };
++  tcp_connections: number | null; threads: number | null; processes: number | null;
++  network_errors_1h: number | null; link_speed_bytes: number | null; uptime_seconds: number | null;
++  series: { cpu: Pt[]; memory: Pt[]; net_in: Pt[]; net_out: Pt[]; disk_read: Pt[]; disk_write: Pt[] };
++}
++interface Resp { range: string; servers: ServerData[]; to?: number }
++
++const RANGES = [["1h", "1 hour"], ["6h", "6 hours"], ["24h", "24 hours"], ["7d", "7 days"]] as const;
++const lvl = (p: number | null | undefined, warn = 75, bad = 90) => (p == null ? "unk" : p >= bad ? "bad" : p >= warn ? "warn" : "ok");
++const TXT = { ok: "text-pm-ok", warn: "text-amber-500", bad: "text-pm-bad", unk: "text-pm-unk" };
++const BG = { ok: "bg-pm-ok", warn: "bg-amber-500", bad: "bg-pm-bad", unk: "bg-pm-unk" };
++
++export const bytes = (b: number | null | undefined) => {
++  if (b == null) return "—";
++  const u = ["B", "KB", "MB", "GB", "TB"]; let i = 0, v = b;
++  while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
++  return `${v.toFixed(v >= 100 || i === 0 ? 0 : 1)} ${u[i]}`;
++};
++const bits = (B: number | null | undefined) => {
++  if (B == null) return "—";
++  const b = B * 8;
++  return b >= 1e9 ? `${(b / 1e9).toFixed(2)} Gb/s` : b >= 1e6 ? `${(b / 1e6).toFixed(1)} Mb/s` : b >= 1e3 ? `${(b / 1e3).toFixed(0)} kb/s` : `${b.toFixed(0)} b/s`;
++};
++const perSec = (B: number | null | undefined) => (B == null ? "—" : `${bytes(B)}/s`);
++const pct = (v: number | null | undefined) => (v == null ? "—" : `${v.toFixed(v >= 10 ? 0 : 1)}%`);
++const num = (v: number | null | undefined, d = 0) => (v == null ? "—" : v.toLocaleString("en-IN", { maximumFractionDigits: d }));
++function uptime(s: number | null) {
++  if (s == null) return "—";
++  const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
++  return d ? `${d} d ${h} h` : h ? `${h} h ${m} min` : `${m} min`;
++}
++
++const CKEY = "pm.servers.collapsed";
++function loadCollapsed(): Record<string, boolean> {
++  try { return JSON.parse(localStorage.getItem(CKEY) || "{}"); } catch { return {}; }
++}
++function saveCollapsed(v: Record<string, boolean>) {
++  try { localStorage.setItem(CKEY, JSON.stringify(v)); } catch { /* not remembered in private windows */ }
++}
++
++/** Server Health of one broker: every metric Prometheus has for the servers linked to it. */
++export default function ServerHealthPage() {
++  const { code = "" } = useParams();
++  const { brokers, ready, tz } = useLive();
++  const { can } = useAuth();
++  const [range, setRange] = useState("1h");
++  const b = brokers.find((x) => x.code === decodeURIComponent(code));
++  const { data, error, loading, reload } = useFetch<Resp>(b ? `/brokers/${b.id}/server-health` : null, { range }, 15_000);
++  const [collapsed, setCollapsed] = useState<Record<string, boolean>>(loadCollapsed);
++  const setC = (next: Record<string, boolean>) => { setCollapsed(next); saveCollapsed(next); };
++  if (!b) return !ready ? <div className="py-20 text-center text-pm-muted">Loading…</div> : <div className="pm-card mx-auto max-w-lg p-10 text-center text-pm-muted">Broker not found.</div>;
++  const servers = data?.servers ?? [];
++  const up = servers.filter((s) => s.up).length;
++  const attention = servers.filter((s) => s.up && [s.cpu_pct, s.memory.used_pct, ...s.disks.map((d) => d.used_pct)].some((v) => v != null && v >= 90)).length;
++  return (
++    <div className="mx-auto max-w-[1400px]">
++      <div className="mb-6">
++        <div className="mb-1 text-[12.5px] text-pm-muted"><Link to="/" className="hover:text-pm-accent">Overview</Link> / <Link to={`/broker/${encodeURIComponent(b.code)}`} className="hover:text-pm-accent">{b.name}</Link> / Server Health</div>
++        <div className="flex flex-wrap items-end justify-between gap-3">
++          <h1 className="text-[24px] font-extrabold tracking-tight text-pm-text sm:text-[26px]">{b.name} Monitoring <span className="font-medium text-pm-accent">/ Server Health</span></h1>
++          <BrokerTabs broker={b} />
++        </div>
++      </div>
++
++      {!data && !error ? (
++        <div className="pm-card flex items-center justify-center gap-2 p-16 text-pm-muted"><Loader2 className="h-5 w-5 animate-spin" />Reading Prometheus…</div>
++      ) : error && !data ? (
++        <div className="pm-card p-10 text-center"><div className="font-semibold text-pm-bad">{error}</div><p className="mt-1 text-[13px] text-pm-muted">Heartbeat monitoring is not affected.</p></div>
++      ) : !servers.length ? (
++        <div className="pm-card flex flex-col items-center px-6 py-14 text-center">
++          <ServerCog className="mb-3 h-10 w-10 text-pm-accent" />
++          <div className="text-[17px] font-bold text-pm-text">No servers linked to {b.name} yet</div>
++          <p className="mt-1 max-w-md text-[13.5px] text-pm-muted">Servers are read from Prometheus. An administrator chooses which servers belong to this broker.</p>
++          {can("settings.manage") && <Link to="/settings#servers" className="mt-4 font-semibold text-pm-accent">Link servers in Settings →</Link>}
++        </div>
++      ) : (
++        <>
++          <div className="mb-6 grid grid-cols-2 gap-3 sm:gap-4 xl:grid-cols-4">
++            <StatTile icon={<Server />} value={servers.length} label="Servers" />
++            <StatTile icon={<CheckCircle2 />} value={up} label="UP" tone="ok" />
++            <StatTile icon={<AlertTriangle />} value={servers.length - up} label="DOWN" tone={servers.length - up ? "bad" : "unk"} />
++            <StatTile icon={<Gauge />} value={attention} label="Over 90% (CPU, RAM or disk)" tone={attention ? "bad" : "unk"} />
++          </div>
++          <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
++            <div className="flex rounded-xl bg-pm-surface2 p-1" role="group" aria-label="Time range">
++              {RANGES.map(([k, l]) => (
++                <button key={k} onClick={() => setRange(k)} aria-pressed={range === k} data-testid={`range-${k}`}
++                  className={`rounded-lg px-3 py-1.5 text-[12.5px] font-semibold ${range === k ? "bg-pm-accent text-white" : "text-pm-muted hover:text-pm-text"}`}>{l}</button>
++              ))}
++            </div>
++            <div className="flex flex-wrap items-center gap-3">
++              <span className={`text-[12.5px] text-pm-muted ${loading ? "opacity-60" : ""}`}>From Prometheus · updated {data?.to ? fmtStamp(new Date(data.to * 1000).toISOString(), tz) : "—"} · refreshes every 15 s</span>
++              <div className="flex rounded-xl bg-pm-surface2 p-1">
++                <button onClick={() => setC(Object.fromEntries(servers.map((x) => [x.id, true])))} data-testid="collapse-all"
++                  className="flex items-center gap-1 rounded-lg px-2.5 py-1 text-[12.5px] font-semibold text-pm-muted hover:text-pm-text"><ChevronsDownUp className="h-4 w-4" />Minimise all</button>
++                <button onClick={() => setC({})} data-testid="expand-all"
++                  className="flex items-center gap-1 rounded-lg px-2.5 py-1 text-[12.5px] font-semibold text-pm-muted hover:text-pm-text"><ChevronsUpDown className="h-4 w-4" />Expand all</button>
++              </div>
++            </div>
++          </div>
++          <div className="space-y-5">{servers.map((s) => (
++            <ServerCard key={s.id} s={s} tz={tz} open={!collapsed[s.id]} canEdit={can("settings.manage")} onRenamed={() => void reload(true)}
++              onToggle={() => setC({ ...collapsed, [s.id]: !collapsed[s.id] })} />
++          ))}</div>
++        </>
++      )}
++    </div>
++  );
++}
++
++const ServerCard = memo(function ServerCard({ s, tz, open, onToggle, canEdit, onRenamed }: {
++  s: ServerData; tz: string; open: boolean; onToggle: () => void; canEdit: boolean; onRenamed: () => void;
++}) {
++  const bootAt = s.uptime_seconds != null ? new Date(Date.now() - s.uptime_seconds * 1000).toISOString() : null;
++  return (
++    <section className="pm-card overflow-hidden" data-testid={`server-${s.host_name || s.name}`} data-up={s.up} data-open={open}>
++      <div className={`h-1 ${s.up ? "bg-pm-ok" : "bg-pm-bad"}`} />
++      <div className={open ? "p-4 sm:p-6" : "px-4 py-3 sm:px-6"}>
++        <div className={`flex flex-wrap items-center justify-between gap-3 ${open ? "mb-5" : ""}`}>
++          <div className="flex min-w-0 flex-1 items-center gap-3">
++            <div className={`flex shrink-0 items-center justify-center rounded-2xl ${open ? "h-12 w-12" : "h-10 w-10"} ${s.up ? "bg-pm-okbg text-pm-ok" : "bg-pm-badbg text-pm-bad"}`}><Server className={open ? "h-6 w-6" : "h-5 w-5"} /></div>
++            <div className="min-w-0">
++              <ServerName s={s} canEdit={canEdit} onRenamed={onRenamed} />
++              {open && <div className="text-[12.5px] text-pm-muted">{[s.os, s.cores ? `${s.cores} cores` : null, s.memory.total_bytes ? `${bytes(s.memory.total_bytes)} RAM` : null, s.storage.total_bytes ? `${bytes(s.storage.total_bytes)} storage` : null].filter(Boolean).join(" · ")}</div>}
++            </div>
++          </div>
++          {!open && (
++            <div className="flex flex-wrap items-center gap-2" data-testid="mini-stats">
++              {([["CPU", s.cpu_pct, 75], ["RAM", s.memory.used_pct, 75], ["Storage", s.storage.used_pct, 80]] as const).map(([k, v, w]) => (
++                <span key={k} className="rounded-lg bg-pm-surface2 px-2.5 py-1 text-[12px] text-pm-muted">{k} <b className={`tabular-nums ${TXT[lvl(v, w, 90)]}`}>{pct(v)}</b></span>
++              ))}
++              {s.disks.filter((d) => (d.used_pct ?? 0) >= 90).map((d) => <span key={d.name} className="rounded-lg bg-pm-badbg px-2.5 py-1 text-[12px] font-semibold text-pm-bad">{d.name} {pct(d.used_pct)}</span>)}
++            </div>
++          )}
++          <div className="flex items-center gap-3">
++            {open && <span className="flex items-center gap-1.5 text-[12.5px] text-pm-muted" title={bootAt ? `Last boot ${fmtStamp(bootAt, tz)}` : undefined}><Clock className="h-4 w-4" />Up {uptime(s.uptime_seconds)}</span>}
++            <span className={`rounded-lg px-3 py-1.5 text-[12.5px] font-extrabold tracking-wide ${s.up ? "bg-pm-okbg text-pm-ok" : "bg-pm-badbg text-pm-bad"}`}>{s.up ? "SERVER UP" : "SERVER DOWN"}</span>
++            <button onClick={onToggle} aria-expanded={open} data-testid="toggle-server" title={open ? "Minimise" : "Maximise"}
++              className="flex h-9 w-9 items-center justify-center rounded-xl bg-pm-surface2 text-pm-muted transition hover:text-pm-text">
++              <ChevronDown className={`h-5 w-5 transition-transform ${open ? "rotate-180" : ""}`} />
++            </button>
++          </div>
++        </div>
++        {open && <>
++        {!s.up && <div className="mb-4 rounded-xl bg-pm-badbg px-4 py-2.5 text-[13px] font-semibold text-pm-bad">Prometheus cannot reach this server's exporter. Values below are the last ones received.</div>}
++
++        <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
++          <Ring icon={<Cpu />} label="CPU" value={s.cpu_pct} lines={[`User ${pct(s.cpu_user_pct)} · System ${pct(s.cpu_system_pct)}`, `${s.queue_label}: ${num(s.queue, 2)}`]} />
++          <Ring icon={<MemoryStick />} label="Memory (RAM)" value={s.memory.used_pct} lines={[`${bytes(s.memory.used_bytes)} used of ${bytes(s.memory.total_bytes)}`, `${bytes(s.memory.available_bytes)} available`]} />
++          <Ring icon={<HardDrive />} label="Storage" value={s.storage.used_pct} warn={80} lines={[`${bytes(s.storage.used_bytes)} used of ${bytes(s.storage.total_bytes)}`, `${bytes(s.storage.free_bytes)} free`]} />
++          <Ring icon={<MemoryStick />} label={s.swap.label} value={s.swap.used_pct} lines={[s.swap.total_bytes ? `${bytes(s.swap.used_bytes)} used of ${bytes(s.swap.total_bytes)}` : "Not configured", ""]} />
++        </div>
++
++        <div className="mt-5 grid grid-cols-1 gap-4 xl:grid-cols-2">
++          <Panel title="CPU usage" now={pct(s.cpu_pct)}><LineChart label="CPU %" tz={tz} max={100} fmt={(v) => `${Math.round(v)}%`} tipFmt={(v) => `${v.toFixed(1)}%`} series={[{ name: "CPU", cls: "text-pm-accent", points: s.series.cpu }]} /></Panel>
++          <Panel title="Memory usage" now={pct(s.memory.used_pct)}><LineChart label="Memory %" tz={tz} max={100} fmt={(v) => `${Math.round(v)}%`} tipFmt={(v) => `${v.toFixed(1)}%`} series={[{ name: "Memory", cls: "text-violet-500", points: s.series.memory }]} /></Panel>
++          <Panel title="Network" now={<><ArrowDown className="inline h-3.5 w-3.5 text-pm-ok" />{bits(s.network.in_bytes_per_s)} <ArrowUp className="ml-1 inline h-3.5 w-3.5 text-pm-accent" />{bits(s.network.out_bytes_per_s)}</>}>
++            <LineChart label="Network" tz={tz} fmt={(v) => bits(v).replace(/\.\d+ /, " ")} tipFmt={bits} series={[{ name: "In", cls: "text-pm-ok", points: s.series.net_in }, { name: "Out", cls: "text-pm-accent", points: s.series.net_out }]} />
++          </Panel>
++          <Panel title="Disk activity" now={<>R {perSec(s.disk_io.read_bytes_per_s)} · W {perSec(s.disk_io.write_bytes_per_s)}</>}>
++            <LineChart label="Disk activity" tz={tz} fmt={(v) => perSec(v).replace(/\.\d+ /, " ")} tipFmt={perSec} series={[{ name: "Read", cls: "text-amber-500", points: s.series.disk_read }, { name: "Write", cls: "text-pink-500", points: s.series.disk_write }]} />
++          </Panel>
++        </div>
++
++        <div className="mt-5 grid grid-cols-1 gap-4 xl:grid-cols-[1.4fr,1fr]">
++          <div className="rounded-xl border border-pm-border">
++            <div className="flex items-center gap-2 border-b border-pm-border px-4 py-2.5 text-[13.5px] font-bold text-pm-text"><HardDrive className="h-4 w-4 text-pm-muted" />Drives</div>
++            <div className="overflow-x-auto">
++              <table className="w-full min-w-[480px] text-[12.5px]">
++                <thead><tr className="text-left text-pm-muted">{["Drive", "Used", "", "Used", "Free", "Total", "Busy"].map((h, i) => <th key={i} className="px-3 py-2 font-semibold">{h}</th>)}</tr></thead>
++                <tbody>
++                  {s.disks.map((d) => {
++                    const l = lvl(d.used_pct, 80, 90);
++                    return (
++                      <tr key={d.name} className="border-t border-pm-border" data-testid={`disk-${d.name}`}>
++                        <td className="px-3 py-2 font-mono font-semibold text-pm-text">{d.name}</td>
++                        <td className="w-[30%] px-3 py-2"><div className="h-2 overflow-hidden rounded-full bg-pm-surface2"><div className={`h-full rounded-full ${BG[l]}`} style={{ width: `${Math.min(100, d.used_pct ?? 0)}%` }} /></div></td>
++                        <td className={`px-1 py-2 text-right font-bold tabular-nums ${TXT[l]}`}>{pct(d.used_pct)}</td>
++                        <td className="px-3 py-2 tabular-nums text-pm-text">{bytes(d.used_bytes)}</td>
++                        <td className="px-3 py-2 tabular-nums text-pm-text">{bytes(d.free_bytes)}</td>
++                        <td className="px-3 py-2 tabular-nums text-pm-muted">{bytes(d.size_bytes)}</td>
++                        <td className="px-3 py-2 tabular-nums text-pm-muted">{pct(d.busy_pct)}</td>
++                      </tr>
++                    );
++                  })}
++                  {!s.disks.length && <tr><td colSpan={7} className="px-3 py-4 text-center text-pm-muted">No drive data</td></tr>}
++                </tbody>
++              </table>
++            </div>
++          </div>
++          <div className="rounded-xl border border-pm-border">
++            <div className="flex items-center gap-2 border-b border-pm-border px-4 py-2.5 text-[13.5px] font-bold text-pm-text"><Network className="h-4 w-4 text-pm-muted" />Details</div>
++            <dl className="grid grid-cols-2 gap-x-4 gap-y-2 p-4 text-[12.5px]">
++              {([
++                ["Available RAM", bytes(s.memory.available_bytes)], ["Cached RAM", bytes(s.memory.cached_bytes)],
++                ["Processes", num(s.processes)], ["Threads", num(s.threads)],
++                ["TCP connections", num(s.tcp_connections)], ["Disk busy (max)", pct(s.disk_busy_pct)],
++                ["Disk reads / s", num(s.iops.read)], ["Disk writes / s", num(s.iops.write)],
++                [s.queue_label, num(s.queue, 2)], ["Network errors (1 h)", num(s.network_errors_1h)],
++                ["Link speed", bits(s.link_speed_bytes)], ["Last boot", bootAt ? fmtStamp(bootAt, tz).replace(/:\d\d (?=[A-Z])/, " ") : "—"],
++              ] as const).map(([k, v]) => (
++                <div key={k} className="flex flex-col"><dt className="text-pm-muted">{k}</dt><dd className="font-semibold tabular-nums text-pm-text">{v}</dd></div>
++              ))}
++            </dl>
++          </div>
++        </div>
++        </>}
++      </div>
++    </section>
++  );
++});
++
++function Panel({ title, now, children }: { title: string; now: React.ReactNode; children: React.ReactNode }) {
++  return (
++    <div className="rounded-xl border border-pm-border p-4">
++      <div className="mb-2 flex items-baseline justify-between gap-2"><span className="text-[13.5px] font-bold text-pm-text">{title}</span><span className="text-[12.5px] font-semibold tabular-nums text-pm-text">{now}</span></div>
++      {children}
++    </div>
++  );
++}
++
++function Ring({ icon, label, value, lines, warn = 75 }: { icon: React.ReactNode; label: string; value: number | null; lines: string[]; warn?: number }) {
++  const l = lvl(value, warn, 90);
++  const R = 30, C = 2 * Math.PI * R, v = Math.min(100, Math.max(0, value ?? 0));
++  return (
++    <div className="flex items-center gap-3 rounded-xl bg-pm-surface2/60 p-3 sm:p-4" data-testid={`ring-${label}`}>
++      <div className={`relative h-[76px] w-[76px] shrink-0 ${TXT[l]}`}>
++        <svg viewBox="0 0 76 76" className="h-full w-full -rotate-90">
++          <circle cx="38" cy="38" r={R} fill="none" strokeWidth="8" className="stroke-pm-border" />
++          {value != null && <circle cx="38" cy="38" r={R} fill="none" strokeWidth="8" stroke="currentColor" strokeLinecap="round" strokeDasharray={`${(v / 100) * C} ${C}`} />}
++        </svg>
++        <div className="absolute inset-0 flex items-center justify-center text-[16px] font-extrabold tabular-nums">{value == null ? "—" : `${Math.round(value)}%`}</div>
++      </div>
++      <div className="min-w-0">
++        <div className="flex items-center gap-1.5 text-[13px] font-bold text-pm-text [&>svg]:h-4 [&>svg]:w-4 [&>svg]:text-pm-muted">{icon}{label}</div>
++        {lines.filter(Boolean).map((t) => <div key={t} className="text-[11.5px] leading-snug tabular-nums text-pm-muted">{t}</div>)}
++      </div>
++    </div>
++  );
++}
++
++/** Server name with an edit (pencil) button for admins; the EC2 host name stays visible underneath. */
++function ServerName({ s, canEdit, onRenamed }: { s: ServerData; canEdit: boolean; onRenamed: () => void }) {
++  const [editing, setEditing] = useState(false);
++  const [val, setVal] = useState(s.name);
++  const ref = useRef<HTMLInputElement>(null);
++  const { busy, run } = useAction();
++  useEffect(() => { if (editing) { setVal(s.host_name && s.name === s.host_name ? "" : s.name); setTimeout(() => ref.current?.focus(), 0); } }, [editing, s.name, s.host_name]);
++  async function save() {
++    const ok = await run(() => api.put(`/servers/${s.id}/name`, { name: val }), val.trim() ? "Server renamed" : "Name reset to the host name");
++    if (ok !== undefined) { setEditing(false); onRenamed(); }
++  }
++  if (editing) {
++    return (
++      <div className="flex flex-wrap items-center gap-2">
++        <input ref={ref} value={val} maxLength={64} onChange={(e) => setVal(e.target.value)} placeholder={s.host_name || "Display name"} aria-label="Server display name" data-testid="rename-input"
++          onKeyDown={(e) => { if (e.key === "Enter") void save(); if (e.key === "Escape") setEditing(false); }}
++          className="h-9 w-56 rounded-xl border border-pm-accent bg-pm-surface px-3 text-[15px] font-semibold text-pm-text focus:outline-none" />
++        <button onClick={() => void save()} disabled={busy} className="flex h-9 items-center gap-1 rounded-xl bg-pm-accent px-3 text-[13px] font-semibold text-white" data-testid="rename-save"><Check className="h-4 w-4" />Save</button>
++        <button onClick={() => setEditing(false)} className="flex h-9 w-9 items-center justify-center rounded-xl bg-pm-surface2 text-pm-muted hover:text-pm-text" aria-label="Cancel"><X className="h-4 w-4" /></button>
++        <span className="w-full text-[11.5px] text-pm-muted">Leave empty to show the host name ({s.host_name || "—"}).</span>
++      </div>
++    );
++  }
++  return (
++    <div className="min-w-0">
++      <div className="flex items-center gap-1.5">
++        <span className="truncate text-[19px] font-bold text-pm-text" data-testid="server-name">{s.name}</span>
++        {canEdit && (
++          <button onClick={() => setEditing(true)} title="Rename this server" aria-label={`Rename ${s.name}`} data-testid="rename-server"
++            className="rounded-lg p-1.5 text-pm-muted transition hover:bg-pm-surface2 hover:text-pm-accent"><Pencil className="h-4 w-4" /></button>
++        )}
++      </div>
++      {s.host_name && s.host_name !== s.name && <div className="font-mono text-[11.5px] text-pm-muted" data-testid="server-host">{s.host_name}</div>}
++    </div>
++  );
++}
+diff -ruN a/frontend/src/pages/premium/SimpleSettingsPage.tsx b/frontend/src/pages/premium/SimpleSettingsPage.tsx
+--- a/frontend/src/pages/premium/SimpleSettingsPage.tsx	2026-11-18 11:28:36.019088362 +0000
++++ b/frontend/src/pages/premium/SimpleSettingsPage.tsx	2026-11-18 11:28:36.020939071 +0000
+@@ -1,5 +1,5 @@
+ import { useEffect, useState } from "react";
+-import { Save } from "lucide-react";
++import { Save, Server } from "lucide-react";
+ import { api } from "@/api/client";
+ import { useFetch } from "@/hooks/useApi";
+ import { useAction } from "@/hooks/useAction";
+@@ -27,13 +27,14 @@
+       </div>
+       {admin && <Timings />}
+       {admin && <BrokerNames />}
++      {admin && <Servers />}
+       <Password />
+     </div>
+   );
+ }
+ 
+-function Section({ title, children }: { title: string; children: React.ReactNode }) {
+-  return <section className="pm-card p-5 sm:p-6"><h2 className="mb-4 text-[17px] font-bold text-pm-text">{title}</h2>{children}</section>;
++function Section({ title, children, id }: { title: string; children: React.ReactNode; id?: string }) {
++  return <section id={id} className="pm-card scroll-mt-4 p-5 sm:p-6"><h2 className="mb-4 text-[17px] font-bold text-pm-text">{title}</h2>{children}</section>;
+ }
+ 
+ function Timings() {
+@@ -146,4 +147,64 @@
+       </div>
+     </Section>
+   );
++}
++
++interface PromServer { id: string; name: string; host_name: string | null; custom_name: string | null; kind: string; up: boolean; broker_code: string | null }
++
++/** Server Health: link each Prometheus server to the broker it runs for, and optionally rename it. */
++function Servers() {
++  const { brokers } = useLive();
++  const { data, error, reload } = useFetch<{ items: PromServer[] }>("/servers");
++  const [links, setLinks] = useState<Record<string, string>>({});
++  const [names, setNames] = useState<Record<string, string>>({});
++  const { busy, run } = useAction();
++  useEffect(() => {
++    if (!data) return;
++    const l: Record<string, string> = {}, n: Record<string, string> = {};
++    data.items.forEach((h) => { if (h.broker_code) l[h.id] = h.broker_code; if (h.custom_name) n[h.id] = h.custom_name; });
++    setLinks(l); setNames(n);
++  }, [data]);
++  useEffect(() => { if (window.location.hash === "#servers") document.getElementById("servers")?.scrollIntoView(); }, [data]);
++  const key = (o: Record<string, string>) => JSON.stringify(Object.entries(o).filter(([, v]) => v.trim()).sort());
++  const savedL = Object.fromEntries((data?.items || []).filter((h) => h.broker_code).map((h) => [h.id, h.broker_code!]));
++  const savedN = Object.fromEntries((data?.items || []).filter((h) => h.custom_name).map((h) => [h.id, h.custom_name!]));
++  const dirty = !!data && (key(links) !== key(savedL) || key(names) !== key(savedN));
++  async function save() {
++    const clean = Object.fromEntries(Object.entries(names).map(([k, v]) => [k, v.trim()]).filter(([, v]) => v));
++    const ok = await run(async () => {
++      await api.put("/settings/metrics.server_brokers", { value: links });
++      await api.put("/settings/metrics.server_names", { value: clean });
++    }, "Saved — Server Health shows these servers under their broker");
++    if (ok !== undefined) void reload();
++  }
++  return (
++    <Section id="servers" title="Servers (Server Health)">
++      <p className="-mt-2 mb-4 text-[13px] text-pm-muted">Servers found in Prometheus (Windows or Linux exporter). Choose the broker each server runs for — it then appears under that broker as <b>Server Health</b>. Nothing is linked automatically. A display name is optional.</p>
++      {error ? <p className="text-[13px] text-pm-bad">{error}</p> : !data ? <p className="text-[13px] text-pm-muted">Reading Prometheus…</p> : !data.items.length ? (
++        <p className="text-[13px] text-pm-muted">Prometheus has no server with windows_exporter or node_exporter metrics.</p>
++      ) : (
++        <div className="divide-y divide-pm-border rounded-xl border border-pm-border">
++          {data.items.map((h) => (
++            <div key={h.id} className="flex flex-wrap items-center gap-3 px-3 py-2.5" data-testid={`server-${h.host_name || h.id}`}>
++              <Server className="h-4 w-4 shrink-0 text-pm-muted" />
++              <div className="min-w-[170px] flex-1">
++                <div className="font-mono text-[13px] font-semibold text-pm-text">{h.host_name || "(no host name)"}</div>
++                <div className="text-[11.5px] text-pm-muted">{h.kind === "windows" ? "Windows" : "Linux"} · <span className={h.up ? "text-pm-ok" : "text-pm-bad"}>{h.up ? "UP" : "DOWN"}</span></div>
++              </div>
++              <input className={`${pmInput} w-44`} placeholder="Display name (optional)" value={names[h.id] ?? ""} aria-label={`Display name for ${h.host_name || h.id}`}
++                onChange={(e) => setNames((m) => ({ ...m, [h.id]: e.target.value }))} />
++              <select className={`${pmInput} w-48`} value={links[h.id] || ""} aria-label={`Broker for ${h.host_name || h.id}`}
++                onChange={(e) => setLinks((m) => { const n = { ...m }; if (e.target.value) n[h.id] = e.target.value; else delete n[h.id]; return n; })}>
++                <option value="">— not linked —</option>
++                {brokers.map((b) => <option key={b.id} value={b.code}>{b.name}</option>)}
++              </select>
++            </div>
++          ))}
++        </div>
++      )}
++      <div className="mt-4 flex justify-end">
++        <button className={`${pmBtn} bg-pm-accent text-white`} disabled={busy || !dirty} onClick={() => void save()}><Save className="h-4 w-4" />Save servers</button>
++      </div>
++    </Section>
++  );
+ }
+diff -ruN a/frontend/src/routes/AppRoutes.tsx b/frontend/src/routes/AppRoutes.tsx
+--- a/frontend/src/routes/AppRoutes.tsx	2026-11-18 11:28:36.019236991 +0000
++++ b/frontend/src/routes/AppRoutes.tsx	2026-11-18 11:28:36.021059725 +0000
+@@ -10,6 +10,7 @@
+ const UsersAccess = lazy(() => import("@/pages/premium/UsersAccessPage"));
+ const SimpleSettings = lazy(() => import("@/pages/premium/SimpleSettingsPage"));
+ const AppHistory = lazy(() => import("@/pages/premium/AppHistoryPage"));
++const ServerHealth = lazy(() => import("@/pages/premium/ServerHealthPage"));
+ 
+ function RequireAuth({ children }: { children: ReactNode }) {
+   const { user, loading } = useAuth();
+@@ -34,6 +35,7 @@
+           <Route index element={<AllBrokers />} />
+           <Route path="broker/:code" element={<BrokerDashboard />} />
+           <Route path="broker/:code/app/:id" element={<AppHistory />} />
++          <Route path="broker/:code/servers" element={<ServerHealth />} />
+           <Route path="users" element={<Perm p="users.manage"><UsersAccess /></Perm>} />
+           <Route path="settings" element={<SimpleSettings />} />
+           {/* Everything else (discovery, investigation, incidents) runs internally; old links go home. */}

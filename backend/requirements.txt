@@ -1,0 +1,15 @@
+# Runtime dependencies (Python 3.12, Ubuntu 24.04). Pinned to the versions tested.
+fastapi==0.115.14
+starlette==0.46.2
+uvicorn[standard]==0.32.1
+pydantic==2.13.5
+pydantic-settings==2.16.2
+SQLAlchemy==2.0.57
+alembic==1.14.1
+# 7.17.x client is compatible with Elasticsearch 7.14 servers
+elasticsearch==7.17.12
+urllib3<3
+bcrypt==4.2.1
+PyJWT==2.10.1
+python-multipart==0.0.32
+tzdata

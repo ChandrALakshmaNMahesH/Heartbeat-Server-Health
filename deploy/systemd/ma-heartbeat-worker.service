@@ -1,0 +1,36 @@
+# Modern Algos Heartbeat Platform - background worker (heartbeat engine, discovery, retention).
+# Reads Elasticsearch (GET/search only) and writes only to the platform's own SQLite file.
+[Unit]
+Description=Modern Algos Heartbeat Platform - worker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ma-heartbeat
+Group=ma-heartbeat
+WorkingDirectory=/opt/modern-algos-heartbeat-platform/current/backend
+Environment=ENV_FILE=/opt/modern-algos-heartbeat-platform/.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/modern-algos-heartbeat-platform/current/venv/bin/python -m app.workers.runner
+KillSignal=SIGTERM
+TimeoutStopSec=45
+Restart=on-failure
+RestartSec=10
+MemoryMax=384M
+MemoryHigh=300M
+CPUQuota=50%
+TasksMax=64
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/modern-algos-heartbeat-platform/data /opt/modern-algos-heartbeat-platform/logs
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

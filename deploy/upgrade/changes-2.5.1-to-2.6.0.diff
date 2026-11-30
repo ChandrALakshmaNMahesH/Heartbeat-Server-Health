@@ -1,0 +1,647 @@
+diff -ruN a/backend/app/__init__.py b/backend/app/__init__.py
+--- a/backend/app/__init__.py	2026-11-19 13:07:59.010361363 +0000
++++ b/backend/app/__init__.py	2026-11-19 13:07:59.018080563 +0000
+@@ -1,3 +1,3 @@
+ """Modern Algos Multi-Broker Heartbeat Monitoring Platform - backend package."""
+ 
+-__version__ = "2.5.1"
++__version__ = "2.6.0"
+diff -ruN a/backend/app/api/v1/server_health.py b/backend/app/api/v1/server_health.py
+--- a/backend/app/api/v1/server_health.py	2026-11-19 13:07:59.010637881 +0000
++++ b/backend/app/api/v1/server_health.py	2026-11-19 13:07:59.015523982 +0000
+@@ -41,11 +41,26 @@
+         raise BadRequest(f"Prometheus query failed: {exc}") from exc
+ 
+ 
++@router.get("/server-health", summary="Every server the user may see, across brokers (Overview)")
++def all_server_health(range: str = Query("1h"), scope: AccessScope = Depends(require_perm(P_READ)),  # noqa: A002
++                      db: Session = Depends(get_db), prom: PromGateway = Depends(get_prom)):
++    if range not in sh.RANGES:
++        raise BadRequest("range must be one of " + ", ".join(sh.RANGES))
++    codes = None if scope.can(P_SETTINGS_MANAGE) else {
++        b.code for b in db.query(Broker).all() if scope.can_see_broker(b.id)}
++    try:
++        return sh.overview_health(db, prom, codes, range)
++    except PrometheusUnavailable as exc:
++        raise _down(exc) from exc
++    except PrometheusQueryError as exc:
++        raise BadRequest(f"Prometheus query failed: {exc}") from exc
++
++
+ @router.get("/servers", summary="Servers found in Prometheus, with the broker each one is shown under (admins)")
+ def list_servers(scope: AccessScope = Depends(require_perm(P_SETTINGS_MANAGE)), db: Session = Depends(get_db),
+                  prom: PromGateway = Depends(get_prom)):
+     try:
+-        return {"items": sh.list_servers(db, prom)}
++        return {"items": sh.list_servers(db, prom), "other_targets": sh.other_targets(prom)}
+     except PrometheusUnavailable as exc:
+         raise _down(exc) from exc
+     except PrometheusQueryError as exc:
+diff -ruN a/backend/app/monitoring/server_health.py b/backend/app/monitoring/server_health.py
+--- a/backend/app/monitoring/server_health.py	2026-11-19 13:07:59.010131832 +0000
++++ b/backend/app/monitoring/server_health.py	2026-11-19 13:07:59.017063985 +0000
+@@ -290,3 +290,38 @@
+     return {"total_bytes": size or None, "free_bytes": free if size else None,
+             "used_bytes": size - free if size else None,
+             "used_pct": round(100 * (1 - free / size), 1) if size else None}
++
++
++def overview_health(db: Session, prom: PromGateway, broker_codes: set[str] | None, rng: str = "1h") -> dict:
++    """Every server the user may see, each with the broker it is linked to.
++
++    broker_codes=None (administrators): all servers, including ones not linked to a broker yet.
++    Otherwise only servers linked to one of the given brokers.
++    """
++    if rng not in RANGES:
++        raise ValueError("range must be one of " + ", ".join(RANGES))
++    links = {k: v.upper() for k, v in dict(get_setting(db, "metrics.server_brokers") or {}).items()}
++    names = dict(get_setting(db, "metrics.server_names") or {})
++    allowed = None if broker_codes is None else {c.upper() for c in broker_codes}
++    servers = [s for s in discover(prom) if allowed is None or links.get(s["id"]) in allowed][:40]
++    out: dict = {"range": rng, "servers": []}
++    if servers:
++        key = ("health", tuple(sorted(s["id"] for s in servers)), rng)
++        out = dict(_cached(key, lambda: _health(prom, servers, names, rng)))  # type: ignore[arg-type]
++        out["servers"] = [{**s, "broker_code": links.get(s["id"])} for s in out["servers"]]
++    out["unlinked"] = sum(1 for s in out["servers"] if not s["broker_code"])
++    return out
++
++
++def other_targets(prom: PromGateway) -> list[dict]:
++    """Prometheus targets that are not servers with a Windows/Linux exporter (job name and state only)."""
++    known = {(s["job"], s["instance"]) for s in discover(prom)}
++    out: dict[str, dict] = {}
++    for r in prom.query("up"):
++        job, inst = r["metric"].get("job", ""), r["metric"].get("instance", "")
++        if (job, inst) in known:
++            continue
++        o = out.setdefault(job, {"job": job, "targets": 0, "up": 0})
++        o["targets"] += 1
++        o["up"] += 1 if _num(r["value"][1]) == 1.0 else 0
++    return sorted(out.values(), key=lambda x: x["job"])
+diff -ruN a/frontend/src/components/premium/OverviewTabs.tsx b/frontend/src/components/premium/OverviewTabs.tsx
+--- a/frontend/src/components/premium/OverviewTabs.tsx	1970-01-01 00:00:00.000000000 +0000
++++ b/frontend/src/components/premium/OverviewTabs.tsx	2026-11-19 13:07:59.020242107 +0000
+@@ -0,0 +1,14 @@
++import { NavLink } from "react-router-dom";
++import { Activity, Gauge } from "lucide-react";
++
++/** Heartbeat | Server Health switch on the Overview (all brokers). */
++export function OverviewTabs() {
++  const cls = ({ isActive }: { isActive: boolean }) =>
++    `flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[13px] font-semibold transition ${isActive ? "bg-pm-surface text-pm-text shadow-sm" : "text-pm-muted hover:text-pm-text"}`;
++  return (
++    <nav className="flex rounded-xl bg-pm-surface2 p-1" aria-label="Overview views">
++      <NavLink to="/" end className={cls} data-testid="ov-tab-heartbeat"><Activity className="h-4 w-4" />Heartbeat</NavLink>
++      <NavLink to="/servers" end className={cls} data-testid="ov-tab-servers"><Gauge className="h-4 w-4" />Server Health</NavLink>
++    </nav>
++  );
++}
+diff -ruN a/frontend/src/components/premium/ViewToggle.tsx b/frontend/src/components/premium/ViewToggle.tsx
+--- a/frontend/src/components/premium/ViewToggle.tsx	2026-11-19 13:07:59.013101717 +0000
++++ b/frontend/src/components/premium/ViewToggle.tsx	2026-11-19 13:07:59.020253257 +0000
+@@ -4,7 +4,7 @@
+ 
+ const KEY = "pm.view";
+ export function loadView(): ViewMode {
+-  try { return localStorage.getItem(KEY) === "list" ? "list" : "cards"; } catch { return "cards"; }
++  try { return localStorage.getItem(KEY) === "cards" ? "cards" : "list"; } catch { return "list"; }
+ }
+ export function saveView(v: ViewMode) {
+   try { localStorage.setItem(KEY, v); } catch { /* private window: not remembered */ }
+diff -ruN a/frontend/src/layouts/PremiumLayout.tsx b/frontend/src/layouts/PremiumLayout.tsx
+--- a/frontend/src/layouts/PremiumLayout.tsx	2026-11-19 13:07:59.013195370 +0000
++++ b/frontend/src/layouts/PremiumLayout.tsx	2026-11-19 13:07:59.020289418 +0000
+@@ -1,6 +1,6 @@
+ import { useMemo, useState, type ReactNode } from "react";
+ import { NavLink, Outlet, useLocation, useOutletContext } from "react-router-dom";
+-import { Activity, Building2, Cpu, Gauge, Users, Database, LayoutGrid, LogOut, Menu, Moon, RefreshCw, Settings, Sun, WifiOff, X } from "lucide-react";
++import { Activity, Building2, Cpu, Gauge, ServerCog, Users, Database, LayoutGrid, LogOut, Menu, Moon, RefreshCw, Settings, Sun, WifiOff, X } from "lucide-react";
+ import { Logo } from "@/components/premium/Logo";
+ import { useAuth } from "@/contexts/AuthContext";
+ import { useTheme } from "@/contexts/ThemeContext";
+@@ -63,7 +63,20 @@
+       </div>
+       <div className="px-5 pb-3 pt-1.5 text-[10.5px] font-bold uppercase tracking-[.18em] text-pm-muted">Heartbeat & Server Health</div>
+       <nav className="flex-1 overflow-y-auto px-3">
+-        <NavLink to="/" end className={navCls} onClick={() => setMenuOpen(false)}><LayoutGrid className="h-[18px] w-[18px]" />Overview</NavLink>
++        {(() => {
++          const ovOpen = pathname === "/" || pathname === "/servers";
++          return (
++            <div>
++              <NavLink to="/" className={() => navCls({ isActive: ovOpen })} onClick={() => setMenuOpen(false)} data-testid="nav-overview"><LayoutGrid className="h-[18px] w-[18px]" />Overview</NavLink>
++              {ovOpen && (
++                <div className="mb-1 ml-[22px] mt-0.5 space-y-0.5 border-l border-pm-border pl-2.5">
++                  <NavLink to="/" end className={subCls} onClick={() => setMenuOpen(false)} data-testid="nav-overview-heartbeat"><Activity className="h-4 w-4" />Heartbeat</NavLink>
++                  <NavLink to="/servers" end className={subCls} onClick={() => setMenuOpen(false)} data-testid="nav-overview-servers"><Gauge className="h-4 w-4" />Server Health</NavLink>
++                </div>
++              )}
++            </div>
++          );
++        })()}
+         <div className="mb-1.5 mt-5 flex items-center justify-between px-3 text-[10.5px] font-bold uppercase tracking-[.16em] text-pm-muted">
+           <span>Brokers</span><span className="rounded-md bg-pm-surface2 px-1.5 py-0.5 text-[10.5px]">{brokers.length}</span>
+         </div>
+@@ -105,6 +118,9 @@
+             {live.worker === "RUNNING" ? "Running" : live.ready ? "Stopped" : "Checking"}
+           </span>
+         </div>
++        {can("settings.manage") && (
++          <NavLink to="/servers/setup" className={navCls} onClick={() => setMenuOpen(false)} data-testid="nav-setup"><ServerCog className="h-[18px] w-[18px]" /><span className="flex-1">Server Health Setup</span></NavLink>
++        )}
+         {can("users.manage") && (
+           <NavLink to="/users" className={navCls} onClick={() => setMenuOpen(false)}><Users className="h-[18px] w-[18px]" /><span className="flex-1">Users & Access</span></NavLink>
+         )}
+diff -ruN a/frontend/src/pages/AllBrokersPage.tsx b/frontend/src/pages/AllBrokersPage.tsx
+--- a/frontend/src/pages/AllBrokersPage.tsx	2026-11-19 13:07:59.013567769 +0000
++++ b/frontend/src/pages/AllBrokersPage.tsx	2026-11-19 13:07:59.020438349 +0000
+@@ -6,6 +6,7 @@
+ import { AppGrid } from "@/components/premium/AppGrid";
+ import { ViewToggle, loadView, type ViewMode } from "@/components/premium/ViewToggle";
+ import { AppCard, ICONS } from "@/pages/BrokerDashboardPage";
++import { OverviewTabs } from "@/components/premium/OverviewTabs";
+ import { useLive } from "@/layouts/PremiumLayout";
+ import { Elapsed, fmtStamp } from "@/live/time";
+ import type { LiveBroker } from "@/live/types";
+@@ -47,12 +48,15 @@
+ 
+   return (
+     <div className="mx-auto max-w-[1400px]">
+-      <div className="mb-6">
+-        <h1 className="text-[26px] font-extrabold tracking-tight text-pm-text">Overview</h1>
+-        <p className="mt-1 text-[14px] text-pm-muted">
+-          Brokers and applications are discovered automatically from Elasticsearch.
+-          {defaults && <> A heartbeat is expected every {defaults.expected_interval_seconds} s; an application is DOWN after {defaults.timeout_seconds} s without one.</>}
+-        </p>
++      <div className="mb-6 flex flex-wrap items-end justify-between gap-3">
++        <div>
++          <h1 className="text-[26px] font-extrabold tracking-tight text-pm-text">Overview <span className="font-medium text-pm-accent">/ Heartbeat</span></h1>
++          <p className="mt-1 text-[14px] text-pm-muted">
++            Brokers and applications are discovered automatically from Elasticsearch.
++            {defaults && <> A heartbeat is expected every {defaults.expected_interval_seconds} s; an application is DOWN after {defaults.timeout_seconds} s without one.</>}
++          </p>
++        </div>
++        <OverviewTabs />
+       </div>
+       <div className={`mb-8 grid grid-cols-2 gap-3 sm:gap-4 md:grid-cols-3 ${totals.unknown ? "xl:grid-cols-5" : "xl:grid-cols-4"}`}>
+         <StatTile icon={<Building2 className="h-7 w-7" />} value={ready ? brokers.length : "—"} label="Total Brokers" onClick={openBrokers} active={!showApps && status === "ALL" && !!brokers.length} hint="Show broker cards" />
+diff -ruN a/frontend/src/pages/premium/OverviewServerHealthPage.tsx b/frontend/src/pages/premium/OverviewServerHealthPage.tsx
+--- a/frontend/src/pages/premium/OverviewServerHealthPage.tsx	1970-01-01 00:00:00.000000000 +0000
++++ b/frontend/src/pages/premium/OverviewServerHealthPage.tsx	2026-11-19 13:07:59.020383832 +0000
+@@ -0,0 +1,41 @@
++import { useState } from "react";
++import { Link } from "react-router-dom";
++import { ServerCog, Settings2 } from "lucide-react";
++import { OverviewTabs } from "@/components/premium/OverviewTabs";
++import { useFetch } from "@/hooks/useApi";
++import { useAuth } from "@/contexts/AuthContext";
++import { useLive } from "@/layouts/PremiumLayout";
++import { ServerHealthBody, type ServerResp } from "@/pages/premium/ServerHealthPage";
++
++/** Overview / Server Health: every server the user may see, grouped by broker. */
++export default function OverviewServerHealthPage() {
++  const { brokers } = useLive();
++  const { can } = useAuth();
++  const [range, setRange] = useState("1h");
++  const f = useFetch<ServerResp>("/server-health", { range }, 15_000);
++  return (
++    <div className="mx-auto max-w-[1400px]">
++      <div className="mb-6 flex flex-wrap items-end justify-between gap-3">
++        <div>
++          <h1 className="text-[24px] font-extrabold tracking-tight text-pm-text sm:text-[26px]">Overview <span className="font-medium text-pm-accent">/ Server Health</span></h1>
++          <p className="mt-1 text-[13.5px] text-pm-muted">All servers across brokers, read from Prometheus. Panels start minimised — open the one you need.</p>
++        </div>
++        <div className="flex flex-wrap items-center gap-2">
++          {can("settings.manage") && (
++            <Link to="/servers/setup" data-testid="open-setup" className="flex items-center gap-1.5 rounded-xl border border-pm-border px-3 py-2 text-[13px] font-semibold text-pm-text hover:border-pm-accent hover:text-pm-accent">
++              <Settings2 className="h-4 w-4" />Server Health Setup{f.data?.unlinked ? <span className="rounded-md bg-pm-badbg px-1.5 text-[11px] font-bold text-pm-bad">{f.data.unlinked} not linked</span> : null}
++            </Link>
++          )}
++          <OverviewTabs />
++        </div>
++      </div>
++      <ServerHealthBody {...f} range={range} setRange={setRange} brokers={brokers} empty={
++        <div className="pm-card flex flex-col items-center px-6 py-14 text-center">
++          <ServerCog className="mb-3 h-10 w-10 text-pm-accent" />
++          <div className="text-[17px] font-bold text-pm-text">No servers to show yet</div>
++          <p className="mt-1 max-w-md text-[13.5px] text-pm-muted">{can("settings.manage") ? "Prometheus has no server with the Windows or Linux exporter yet. Server Health Setup explains how to add one." : "No servers are linked to the brokers you can see."}</p>
++          {can("settings.manage") && <Link to="/servers/setup" className="mt-4 font-semibold text-pm-accent">Open Server Health Setup →</Link>}
++        </div>} />
++    </div>
++  );
++}
+diff -ruN a/frontend/src/pages/premium/ServerHealthPage.tsx b/frontend/src/pages/premium/ServerHealthPage.tsx
+--- a/frontend/src/pages/premium/ServerHealthPage.tsx	2026-11-19 13:07:59.013501034 +0000
++++ b/frontend/src/pages/premium/ServerHealthPage.tsx	2026-11-19 13:07:59.020407296 +0000
+@@ -54,28 +54,24 @@
+   return d ? `${d} d ${h} h` : h ? `${h} h ${m} min` : `${m} min`;
+ }
+ 
+-const CKEY = "pm.servers.collapsed";
+-function loadCollapsed(): Record<string, boolean> {
+-  try { return JSON.parse(localStorage.getItem(CKEY) || "{}"); } catch { return {}; }
++// Server panels start minimised; the ones a viewer expands are remembered in this browser.
++const EKEY = "pm.servers.expanded";
++function loadExpanded(): Record<string, boolean> {
++  try { return JSON.parse(localStorage.getItem(EKEY) || "{}"); } catch { return {}; }
+ }
+-function saveCollapsed(v: Record<string, boolean>) {
+-  try { localStorage.setItem(CKEY, JSON.stringify(v)); } catch { /* not remembered in private windows */ }
++function saveExpanded(v: Record<string, boolean>) {
++  try { localStorage.setItem(EKEY, JSON.stringify(v)); } catch { /* not remembered in private windows */ }
+ }
+ 
+ /** Server Health of one broker: every metric Prometheus has for the servers linked to it. */
+ export default function ServerHealthPage() {
+   const { code = "" } = useParams();
+-  const { brokers, ready, tz } = useLive();
++  const { brokers, ready } = useLive();
+   const { can } = useAuth();
+   const [range, setRange] = useState("1h");
+   const b = brokers.find((x) => x.code === decodeURIComponent(code));
+-  const { data, error, loading, reload } = useFetch<Resp>(b ? `/brokers/${b.id}/server-health` : null, { range }, 15_000);
+-  const [collapsed, setCollapsed] = useState<Record<string, boolean>>(loadCollapsed);
+-  const setC = (next: Record<string, boolean>) => { setCollapsed(next); saveCollapsed(next); };
++  const f = useFetch<Resp>(b ? `/brokers/${b.id}/server-health` : null, { range }, 15_000);
+   if (!b) return !ready ? <div className="py-20 text-center text-pm-muted">Loading…</div> : <div className="pm-card mx-auto max-w-lg p-10 text-center text-pm-muted">Broker not found.</div>;
+-  const servers = data?.servers ?? [];
+-  const up = servers.filter((s) => s.up).length;
+-  const attention = servers.filter((s) => s.up && [s.cpu_pct, s.memory.used_pct, ...s.disks.map((d) => d.used_pct)].some((v) => v != null && v >= 90)).length;
+   return (
+     <div className="mx-auto max-w-[1400px]">
+       <div className="mb-6">
+@@ -85,50 +81,86 @@
+           <BrokerTabs broker={b} />
+         </div>
+       </div>
+-
+-      {!data && !error ? (
+-        <div className="pm-card flex items-center justify-center gap-2 p-16 text-pm-muted"><Loader2 className="h-5 w-5 animate-spin" />Reading Prometheus…</div>
+-      ) : error && !data ? (
+-        <div className="pm-card p-10 text-center"><div className="font-semibold text-pm-bad">{error}</div><p className="mt-1 text-[13px] text-pm-muted">Heartbeat monitoring is not affected.</p></div>
+-      ) : !servers.length ? (
++      <ServerHealthBody {...f} range={range} setRange={setRange} empty={
+         <div className="pm-card flex flex-col items-center px-6 py-14 text-center">
+           <ServerCog className="mb-3 h-10 w-10 text-pm-accent" />
+           <div className="text-[17px] font-bold text-pm-text">No servers linked to {b.name} yet</div>
+           <p className="mt-1 max-w-md text-[13.5px] text-pm-muted">Servers are read from Prometheus. An administrator chooses which servers belong to this broker.</p>
+-          {can("settings.manage") && <Link to="/settings#servers" className="mt-4 font-semibold text-pm-accent">Link servers in Settings →</Link>}
+-        </div>
+-      ) : (
+-        <>
+-          <div className="mb-6 grid grid-cols-2 gap-3 sm:gap-4 xl:grid-cols-4">
+-            <StatTile icon={<Server />} value={servers.length} label="Servers" />
+-            <StatTile icon={<CheckCircle2 />} value={up} label="UP" tone="ok" />
+-            <StatTile icon={<AlertTriangle />} value={servers.length - up} label="DOWN" tone={servers.length - up ? "bad" : "unk"} />
+-            <StatTile icon={<Gauge />} value={attention} label="Over 90% (CPU, RAM or disk)" tone={attention ? "bad" : "unk"} />
+-          </div>
+-          <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
+-            <div className="flex rounded-xl bg-pm-surface2 p-1" role="group" aria-label="Time range">
+-              {RANGES.map(([k, l]) => (
+-                <button key={k} onClick={() => setRange(k)} aria-pressed={range === k} data-testid={`range-${k}`}
+-                  className={`rounded-lg px-3 py-1.5 text-[12.5px] font-semibold ${range === k ? "bg-pm-accent text-white" : "text-pm-muted hover:text-pm-text"}`}>{l}</button>
+-              ))}
+-            </div>
+-            <div className="flex flex-wrap items-center gap-3">
+-              <span className={`text-[12.5px] text-pm-muted ${loading ? "opacity-60" : ""}`}>From Prometheus · updated {data?.to ? fmtStamp(new Date(data.to * 1000).toISOString(), tz) : "—"} · refreshes every 15 s</span>
+-              <div className="flex rounded-xl bg-pm-surface2 p-1">
+-                <button onClick={() => setC(Object.fromEntries(servers.map((x) => [x.id, true])))} data-testid="collapse-all"
+-                  className="flex items-center gap-1 rounded-lg px-2.5 py-1 text-[12.5px] font-semibold text-pm-muted hover:text-pm-text"><ChevronsDownUp className="h-4 w-4" />Minimise all</button>
+-                <button onClick={() => setC({})} data-testid="expand-all"
+-                  className="flex items-center gap-1 rounded-lg px-2.5 py-1 text-[12.5px] font-semibold text-pm-muted hover:text-pm-text"><ChevronsUpDown className="h-4 w-4" />Expand all</button>
+-              </div>
++          {can("settings.manage") && <Link to="/servers/setup" className="mt-4 font-semibold text-pm-accent" data-testid="go-setup">Open Server Health Setup →</Link>}
++        </div>} />
++    </div>
++  );
++}
++
++export interface ServerResp extends Resp { unlinked?: number }
++type WithBroker = ServerData & { broker_code?: string | null };
++
++/** Summary boxes, time range, minimise/expand and the server panels. With `brokers`, panels are grouped by broker. */
++export function ServerHealthBody({ data, error, loading, reload, range, setRange, empty, brokers }: {
++  data: ServerResp | null; error: string | null; loading: boolean; reload: (silent?: boolean) => unknown;
++  range: string; setRange: (r: string) => void; empty: React.ReactNode; brokers?: { code: string; name: string }[];
++}) {
++  const { tz } = useLive();
++  const { can } = useAuth();
++  const [expanded, setExpanded] = useState<Record<string, boolean>>(loadExpanded);
++  const setE = (next: Record<string, boolean>) => { setExpanded(next); saveExpanded(next); };
++  if (!data && !error) return <div className="pm-card flex items-center justify-center gap-2 p-16 text-pm-muted"><Loader2 className="h-5 w-5 animate-spin" />Reading Prometheus…</div>;
++  if (error && !data) return <div className="pm-card p-10 text-center"><div className="font-semibold text-pm-bad">{error}</div><p className="mt-1 text-[13px] text-pm-muted">Heartbeat monitoring is not affected.</p></div>;
++  const servers = (data?.servers ?? []) as WithBroker[];
++  if (!servers.length) return <>{empty}</>;
++  const up = servers.filter((s) => s.up).length;
++  const attention = servers.filter((s) => s.up && [s.cpu_pct, s.memory.used_pct, ...s.disks.map((d) => d.used_pct)].some((v) => v != null && v >= 90)).length;
++  const card = (s: WithBroker) => (
++    <ServerCard key={s.id} s={s} tz={tz} open={!!expanded[s.id]} canEdit={can("settings.manage")} onRenamed={() => void reload(true)}
++      onToggle={() => setE({ ...expanded, [s.id]: !expanded[s.id] })} />
++  );
++  let body: React.ReactNode = <div className="space-y-4">{servers.map((s) => card(s))}</div>;
++  if (brokers) {
++    const groups = [...brokers.map((b) => ({ key: b.code, title: b.name, code: b.code as string | null, items: servers.filter((s) => s.broker_code?.toUpperCase() === b.code.toUpperCase()) })),
++      { key: "_none", title: "Not linked to a broker", code: null, items: servers.filter((s) => !s.broker_code || !brokers.some((b) => b.code.toUpperCase() === s.broker_code!.toUpperCase())) }]
++      .filter((g) => g.items.length);
++    body = (
++      <div className="space-y-7">
++        {groups.map((g) => (
++          <section key={g.key} data-testid={`group-${g.key}`}>
++            <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
++              <h2 className="flex items-center gap-2 text-[17px] font-bold text-pm-text">{g.title}<span className="rounded-md bg-pm-surface2 px-2 py-0.5 text-[12px] font-semibold text-pm-muted">{g.items.length} server{g.items.length === 1 ? "" : "s"}</span></h2>
++              {g.code ? <Link to={`/broker/${encodeURIComponent(g.code)}/servers`} className="text-[13px] font-semibold text-pm-accent">Open {g.title} Server Health →</Link>
++                : can("settings.manage") && <Link to="/servers/setup" className="text-[13px] font-semibold text-pm-accent">Link in Server Health Setup →</Link>}
+             </div>
++            <div className="space-y-4">{g.items.map((s) => card(s))}</div>
++          </section>
++        ))}
++      </div>
++    );
++  }
++  return (
++    <>
++      <div className="mb-6 grid grid-cols-2 gap-3 sm:gap-4 xl:grid-cols-4">
++        <StatTile icon={<Server />} value={servers.length} label="Servers" />
++        <StatTile icon={<CheckCircle2 />} value={up} label="UP" tone="ok" />
++        <StatTile icon={<AlertTriangle />} value={servers.length - up} label="DOWN" tone={servers.length - up ? "bad" : "unk"} />
++        <StatTile icon={<Gauge />} value={attention} label="Over 90% (CPU, RAM or disk)" tone={attention ? "bad" : "unk"} />
++      </div>
++      <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
++        <div className="flex rounded-xl bg-pm-surface2 p-1" role="group" aria-label="Time range">
++          {RANGES.map(([k, l]) => (
++            <button key={k} onClick={() => setRange(k)} aria-pressed={range === k} data-testid={`range-${k}`}
++              className={`rounded-lg px-3 py-1.5 text-[12.5px] font-semibold ${range === k ? "bg-pm-accent text-white" : "text-pm-muted hover:text-pm-text"}`}>{l}</button>
++          ))}
++        </div>
++        <div className="flex flex-wrap items-center gap-3">
++          <span className={`text-[12.5px] text-pm-muted ${loading ? "opacity-60" : ""}`}>From Prometheus · updated {data?.to ? fmtStamp(new Date(data.to * 1000).toISOString(), tz) : "—"} · refreshes every 15 s</span>
++          <div className="flex rounded-xl bg-pm-surface2 p-1">
++            <button onClick={() => setE({})} data-testid="collapse-all"
++              className="flex items-center gap-1 rounded-lg px-2.5 py-1 text-[12.5px] font-semibold text-pm-muted hover:text-pm-text"><ChevronsDownUp className="h-4 w-4" />Minimise all</button>
++            <button onClick={() => setE(Object.fromEntries(servers.map((x) => [x.id, true])))} data-testid="expand-all"
++              className="flex items-center gap-1 rounded-lg px-2.5 py-1 text-[12.5px] font-semibold text-pm-muted hover:text-pm-text"><ChevronsUpDown className="h-4 w-4" />Expand all</button>
+           </div>
+-          <div className="space-y-5">{servers.map((s) => (
+-            <ServerCard key={s.id} s={s} tz={tz} open={!collapsed[s.id]} canEdit={can("settings.manage")} onRenamed={() => void reload(true)}
+-              onToggle={() => setC({ ...collapsed, [s.id]: !collapsed[s.id] })} />
+-          ))}</div>
+-        </>
+-      )}
+-    </div>
++        </div>
++      </div>
++      {body}
++    </>
+   );
+ }
+ 
+diff -ruN a/frontend/src/pages/premium/ServerSetupPage.tsx b/frontend/src/pages/premium/ServerSetupPage.tsx
+--- a/frontend/src/pages/premium/ServerSetupPage.tsx	1970-01-01 00:00:00.000000000 +0000
++++ b/frontend/src/pages/premium/ServerSetupPage.tsx	2026-11-19 13:07:59.020394138 +0000
+@@ -0,0 +1,135 @@
++import { useEffect, useMemo, useState } from "react";
++import { Link } from "react-router-dom";
++import { CheckCircle2, CircleSlash, Copy, Link2, Loader2, Save, Server, ServerCog } from "lucide-react";
++import { StatTile } from "@/components/premium/StatTile";
++import { api } from "@/api/client";
++import { useFetch } from "@/hooks/useApi";
++import { useAction } from "@/hooks/useAction";
++import { useLive } from "@/layouts/PremiumLayout";
++import { pmBtn, pmInput } from "@/pages/premium/UsersAccessPage";
++
++interface PromServer { id: string; name: string; host_name: string | null; custom_name: string | null; kind: string; up: boolean; broker_code: string | null }
++interface OtherTarget { job: string; targets: number; up: number }
++
++/** Server Health Setup (admins): link each Prometheus server to a broker, name it, and see how to add more. */
++export default function ServerSetupPage() {
++  const { brokers } = useLive();
++  const { data, error, reload } = useFetch<{ items: PromServer[]; other_targets: OtherTarget[] }>("/servers", {}, 30_000);
++  const [links, setLinks] = useState<Record<string, string>>({});
++  const [names, setNames] = useState<Record<string, string>>({});
++  const [loaded, setLoaded] = useState(false);
++  const { busy, run } = useAction();
++  useEffect(() => {
++    if (!data || loaded) return;
++    const l: Record<string, string> = {}, n: Record<string, string> = {};
++    data.items.forEach((h) => { if (h.broker_code) l[h.id] = h.broker_code; if (h.custom_name) n[h.id] = h.custom_name; });
++    setLinks(l); setNames(n); setLoaded(true);
++  }, [data, loaded]);
++  const items = data?.items ?? [];
++  const norm = (o: Record<string, string>) => JSON.stringify(Object.entries(o).map(([k, v]) => [k, v.trim()]).filter(([, v]) => v).sort());
++  const savedL = Object.fromEntries(items.filter((h) => h.broker_code).map((h) => [h.id, h.broker_code!]));
++  const savedN = Object.fromEntries(items.filter((h) => h.custom_name).map((h) => [h.id, h.custom_name!]));
++  const dirty = loaded && (norm(links) !== norm(savedL) || norm(names) !== norm(savedN));
++  const linked = useMemo(() => items.filter((h) => links[h.id]).length, [items, links]);
++  async function save() {
++    const clean = Object.fromEntries(Object.entries(names).map(([k, v]) => [k, v.trim()]).filter(([, v]) => v));
++    const ok = await run(async () => {
++      await api.put("/settings/metrics.server_brokers", { value: links });
++      await api.put("/settings/metrics.server_names", { value: clean });
++    }, "Saved — servers now show under their broker's Server Health");
++    if (ok !== undefined) { setLoaded(false); void reload(); }
++  }
++  return (
++    <div className="mx-auto max-w-[1200px]">
++      <div className="mb-6">
++        <div className="mb-1 text-[12.5px] text-pm-muted"><Link to="/servers" className="hover:text-pm-accent">Server Health</Link> / Setup</div>
++        <h1 className="text-[24px] font-extrabold tracking-tight text-pm-text sm:text-[26px]">Server Health <span className="font-medium text-pm-accent">/ Setup</span></h1>
++        <p className="mt-1 max-w-3xl text-[13.5px] text-pm-muted">Servers are found automatically in Prometheus (Windows or Linux exporter). Choose the broker each server runs for and, if you like, a display name. Nothing is linked automatically.</p>
++      </div>
++
++      {error && !data ? <div className="pm-card p-10 text-center font-semibold text-pm-bad">{error}</div> : !data ? (
++        <div className="pm-card flex items-center justify-center gap-2 p-16 text-pm-muted"><Loader2 className="h-5 w-5 animate-spin" />Reading Prometheus…</div>
++      ) : (
++        <>
++          <div className="mb-6 grid grid-cols-2 gap-3 sm:gap-4 xl:grid-cols-4">
++            <StatTile icon={<Server />} value={items.length} label="Servers found" />
++            <StatTile icon={<CheckCircle2 />} value={items.filter((h) => h.up).length} label="UP" tone="ok" />
++            <StatTile icon={<Link2 />} value={linked} label="Linked to a broker" />
++            <StatTile icon={<CircleSlash />} value={items.length - linked} label="Not linked" tone={items.length - linked ? "bad" : "unk"} />
++          </div>
++
++          <section className="pm-card mb-6 overflow-hidden" data-testid="setup-table">
++            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-pm-border px-4 py-3 sm:px-5">
++              <h2 className="text-[17px] font-bold text-pm-text">Servers in Prometheus</h2>
++              <button className={`${pmBtn} bg-pm-accent text-white`} disabled={busy || !dirty} onClick={() => void save()} data-testid="setup-save"><Save className="h-4 w-4" />Save changes</button>
++            </div>
++            {!items.length ? <p className="px-5 py-8 text-center text-[13.5px] text-pm-muted">Prometheus has no server with the Windows or Linux exporter yet — see “Add a new server” below.</p> : (
++              <div className="overflow-x-auto">
++                <table className="w-full min-w-[760px] text-[13.5px]">
++                  <thead><tr className="bg-pm-surface2 text-left text-[12px] font-bold text-pm-muted">
++                    <th className="px-4 py-2.5">Status</th><th className="px-4 py-2.5">Server (EC2 name)</th><th className="px-4 py-2.5">Type</th><th className="px-4 py-2.5">Display name</th><th className="px-4 py-2.5">Broker</th>
++                  </tr></thead>
++                  <tbody>
++                    {items.map((h) => (
++                      <tr key={h.id} className="border-t border-pm-border" data-testid={`setup-row-${h.host_name || h.id}`}>
++                        <td className="px-4 py-2.5"><span className={`inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-[11.5px] font-extrabold ${h.up ? "bg-pm-okbg text-pm-ok" : "bg-pm-badbg text-pm-bad"}`}><span className={`h-1.5 w-1.5 rounded-full ${h.up ? "bg-pm-ok" : "bg-pm-bad"}`} />{h.up ? "UP" : "DOWN"}</span></td>
++                        <td className="px-4 py-2.5 font-mono text-[13px] font-semibold text-pm-text">{h.host_name || "(no host name)"}</td>
++                        <td className="px-4 py-2.5 text-pm-muted">{h.kind === "windows" ? "Windows" : "Linux"}</td>
++                        <td className="px-4 py-2.5"><input className={`${pmInput} w-full min-w-[180px]`} placeholder="Optional, e.g. Trading Server 1" value={names[h.id] ?? ""} aria-label={`Display name for ${h.host_name || h.id}`}
++                          onChange={(e) => setNames((m) => ({ ...m, [h.id]: e.target.value }))} /></td>
++                        <td className="px-4 py-2.5"><select className={`${pmInput} w-full min-w-[170px] ${links[h.id] ? "" : "text-pm-muted"}`} value={links[h.id] || ""} aria-label={`Broker for ${h.host_name || h.id}`}
++                          onChange={(e) => setLinks((m) => { const n = { ...m }; if (e.target.value) n[h.id] = e.target.value; else delete n[h.id]; return n; })}>
++                          <option value="">— not linked —</option>
++                          {brokers.map((b) => <option key={b.id} value={b.code}>{b.name}</option>)}
++                        </select></td>
++                      </tr>
++                    ))}
++                  </tbody>
++                </table>
++              </div>
++            )}
++            {dirty && <div className="border-t border-pm-border bg-pm-surface2 px-5 py-2.5 text-[12.5px] text-pm-muted">You have unsaved changes.</div>}
++          </section>
++
++          <div className="grid grid-cols-1 gap-6 lg:grid-cols-[1.5fr,1fr]">
++            <section className="pm-card p-5 sm:p-6">
++              <h2 className="mb-1 flex items-center gap-2 text-[17px] font-bold text-pm-text"><ServerCog className="h-5 w-5 text-pm-accent" />Add a new server</h2>
++              <p className="mb-4 text-[13px] text-pm-muted">The platform only reads Prometheus — it never changes it. A new server appears in the table above by itself, within a minute of Prometheus scraping it.</p>
++              <ol className="space-y-3 text-[13.5px] text-pm-text">
++                <li><b>1. Install the exporter on the server.</b> Windows: <a className="font-semibold text-pm-accent" href="https://github.com/prometheus-community/windows_exporter/releases" target="_blank" rel="noreferrer">windows_exporter</a> (listens on port 9182). Linux: <a className="font-semibold text-pm-accent" href="https://github.com/prometheus/node_exporter/releases" target="_blank" rel="noreferrer">node_exporter</a> (port 9100).</li>
++                <li><b>2. Allow the monitoring server to reach that port</b> (security group: inbound 9182 or 9100 from the monitoring server only).</li>
++                <li><b>3. Add the server to Prometheus</b> — whoever manages Prometheus adds its private IP to the existing job in <code className="rounded bg-pm-surface2 px-1.5 font-mono text-[12px]">prometheus.yml</code> and reloads Prometheus:
++                  <CodeLine text={'- targets: ["<private-ip>:9182"]'} /></li>
++                <li><b>4. Come back here</b>, choose its broker and save.</li>
++              </ol>
++            </section>
++            <section className="pm-card p-5 sm:p-6">
++              <h2 className="mb-1 text-[17px] font-bold text-pm-text">Other Prometheus targets</h2>
++              <p className="mb-3 text-[13px] text-pm-muted">Things Prometheus scrapes that are not servers with a Windows/Linux exporter (for example Prometheus itself). They cannot be shown in Server Health.</p>
++              {!data.other_targets.length ? <p className="text-[13px] text-pm-muted">None.</p> : (
++                <ul className="divide-y divide-pm-border rounded-xl border border-pm-border text-[13px]" data-testid="other-targets">
++                  {data.other_targets.map((t) => (
++                    <li key={t.job} className="flex items-center justify-between gap-3 px-3 py-2"><span className="font-mono font-semibold text-pm-text">job: {t.job}</span>
++                      <span className="text-pm-muted">{t.targets} target{t.targets === 1 ? "" : "s"} · <span className={t.up === t.targets ? "text-pm-ok" : "text-pm-bad"}>{t.up} up</span></span></li>
++                  ))}
++                </ul>
++              )}
++            </section>
++          </div>
++        </>
++      )}
++    </div>
++  );
++}
++
++function CodeLine({ text }: { text: string }) {
++  const [done, setDone] = useState(false);
++  return (
++    <span className="mt-2 flex items-center gap-2 rounded-lg bg-pm-surface2 px-3 py-2 font-mono text-[12.5px]">
++      <span className="flex-1 overflow-x-auto whitespace-pre">{text}</span>
++      <button type="button" className="text-pm-muted hover:text-pm-accent" aria-label="Copy" onClick={() => { navigator.clipboard?.writeText(text).then(() => { setDone(true); setTimeout(() => setDone(false), 1500); }).catch(() => undefined); }}>
++        {done ? <CheckCircle2 className="h-4 w-4 text-pm-ok" /> : <Copy className="h-4 w-4" />}
++      </button>
++    </span>
++  );
++}
+diff -ruN a/frontend/src/pages/premium/SimpleSettingsPage.tsx b/frontend/src/pages/premium/SimpleSettingsPage.tsx
+--- a/frontend/src/pages/premium/SimpleSettingsPage.tsx	2026-11-19 13:07:59.013553060 +0000
++++ b/frontend/src/pages/premium/SimpleSettingsPage.tsx	2026-11-19 13:07:59.020426300 +0000
+@@ -1,5 +1,6 @@
+ import { useEffect, useState } from "react";
+-import { Save, Server } from "lucide-react";
++import { Link } from "react-router-dom";
++import { Save } from "lucide-react";
+ import { api } from "@/api/client";
+ import { useFetch } from "@/hooks/useApi";
+ import { useAction } from "@/hooks/useAction";
+@@ -27,7 +28,12 @@
+       </div>
+       {admin && <Timings />}
+       {admin && <BrokerNames />}
+-      {admin && <Servers />}
++      {admin && (
++        <Section id="servers" title="Servers (Server Health)">
++          <p className="-mt-2 text-[13.5px] text-pm-muted">Linking servers to brokers and naming them now has its own page.</p>
++          <Link to="/servers/setup" className="mt-3 inline-block font-semibold text-pm-accent">Open Server Health Setup →</Link>
++        </Section>
++      )}
+       <Password />
+     </div>
+   );
+@@ -147,64 +153,4 @@
+       </div>
+     </Section>
+   );
+-}
+-
+-interface PromServer { id: string; name: string; host_name: string | null; custom_name: string | null; kind: string; up: boolean; broker_code: string | null }
+-
+-/** Server Health: link each Prometheus server to the broker it runs for, and optionally rename it. */
+-function Servers() {
+-  const { brokers } = useLive();
+-  const { data, error, reload } = useFetch<{ items: PromServer[] }>("/servers");
+-  const [links, setLinks] = useState<Record<string, string>>({});
+-  const [names, setNames] = useState<Record<string, string>>({});
+-  const { busy, run } = useAction();
+-  useEffect(() => {
+-    if (!data) return;
+-    const l: Record<string, string> = {}, n: Record<string, string> = {};
+-    data.items.forEach((h) => { if (h.broker_code) l[h.id] = h.broker_code; if (h.custom_name) n[h.id] = h.custom_name; });
+-    setLinks(l); setNames(n);
+-  }, [data]);
+-  useEffect(() => { if (window.location.hash === "#servers") document.getElementById("servers")?.scrollIntoView(); }, [data]);
+-  const key = (o: Record<string, string>) => JSON.stringify(Object.entries(o).filter(([, v]) => v.trim()).sort());
+-  const savedL = Object.fromEntries((data?.items || []).filter((h) => h.broker_code).map((h) => [h.id, h.broker_code!]));
+-  const savedN = Object.fromEntries((data?.items || []).filter((h) => h.custom_name).map((h) => [h.id, h.custom_name!]));
+-  const dirty = !!data && (key(links) !== key(savedL) || key(names) !== key(savedN));
+-  async function save() {
+-    const clean = Object.fromEntries(Object.entries(names).map(([k, v]) => [k, v.trim()]).filter(([, v]) => v));
+-    const ok = await run(async () => {
+-      await api.put("/settings/metrics.server_brokers", { value: links });
+-      await api.put("/settings/metrics.server_names", { value: clean });
+-    }, "Saved — Server Health shows these servers under their broker");
+-    if (ok !== undefined) void reload();
+-  }
+-  return (
+-    <Section id="servers" title="Servers (Server Health)">
+-      <p className="-mt-2 mb-4 text-[13px] text-pm-muted">Servers found in Prometheus (Windows or Linux exporter). Choose the broker each server runs for — it then appears under that broker as <b>Server Health</b>. Nothing is linked automatically. A display name is optional.</p>
+-      {error ? <p className="text-[13px] text-pm-bad">{error}</p> : !data ? <p className="text-[13px] text-pm-muted">Reading Prometheus…</p> : !data.items.length ? (
+-        <p className="text-[13px] text-pm-muted">Prometheus has no server with windows_exporter or node_exporter metrics.</p>
+-      ) : (
+-        <div className="divide-y divide-pm-border rounded-xl border border-pm-border">
+-          {data.items.map((h) => (
+-            <div key={h.id} className="flex flex-wrap items-center gap-3 px-3 py-2.5" data-testid={`server-${h.host_name || h.id}`}>
+-              <Server className="h-4 w-4 shrink-0 text-pm-muted" />
+-              <div className="min-w-[170px] flex-1">
+-                <div className="font-mono text-[13px] font-semibold text-pm-text">{h.host_name || "(no host name)"}</div>
+-                <div className="text-[11.5px] text-pm-muted">{h.kind === "windows" ? "Windows" : "Linux"} · <span className={h.up ? "text-pm-ok" : "text-pm-bad"}>{h.up ? "UP" : "DOWN"}</span></div>
+-              </div>
+-              <input className={`${pmInput} w-44`} placeholder="Display name (optional)" value={names[h.id] ?? ""} aria-label={`Display name for ${h.host_name || h.id}`}
+-                onChange={(e) => setNames((m) => ({ ...m, [h.id]: e.target.value }))} />
+-              <select className={`${pmInput} w-48`} value={links[h.id] || ""} aria-label={`Broker for ${h.host_name || h.id}`}
+-                onChange={(e) => setLinks((m) => { const n = { ...m }; if (e.target.value) n[h.id] = e.target.value; else delete n[h.id]; return n; })}>
+-                <option value="">— not linked —</option>
+-                {brokers.map((b) => <option key={b.id} value={b.code}>{b.name}</option>)}
+-              </select>
+-            </div>
+-          ))}
+-        </div>
+-      )}
+-      <div className="mt-4 flex justify-end">
+-        <button className={`${pmBtn} bg-pm-accent text-white`} disabled={busy || !dirty} onClick={() => void save()}><Save className="h-4 w-4" />Save servers</button>
+-      </div>
+-    </Section>
+-  );
+ }
+diff -ruN a/frontend/src/routes/AppRoutes.tsx b/frontend/src/routes/AppRoutes.tsx
+--- a/frontend/src/routes/AppRoutes.tsx	2026-11-19 13:07:59.013600691 +0000
++++ b/frontend/src/routes/AppRoutes.tsx	2026-11-19 13:07:59.020575520 +0000
+@@ -11,6 +11,8 @@
+ const SimpleSettings = lazy(() => import("@/pages/premium/SimpleSettingsPage"));
+ const AppHistory = lazy(() => import("@/pages/premium/AppHistoryPage"));
+ const ServerHealth = lazy(() => import("@/pages/premium/ServerHealthPage"));
++const OverviewServers = lazy(() => import("@/pages/premium/OverviewServerHealthPage"));
++const ServerSetup = lazy(() => import("@/pages/premium/ServerSetupPage"));
+ 
+ function RequireAuth({ children }: { children: ReactNode }) {
+   const { user, loading } = useAuth();
+@@ -36,6 +38,8 @@
+           <Route path="broker/:code" element={<BrokerDashboard />} />
+           <Route path="broker/:code/app/:id" element={<AppHistory />} />
+           <Route path="broker/:code/servers" element={<ServerHealth />} />
++          <Route path="servers" element={<OverviewServers />} />
++          <Route path="servers/setup" element={<Perm p="settings.manage"><ServerSetup /></Perm>} />
+           <Route path="users" element={<Perm p="users.manage"><UsersAccess /></Perm>} />
+           <Route path="settings" element={<SimpleSettings />} />
+           {/* Everything else (discovery, investigation, incidents) runs internally; old links go home. */}

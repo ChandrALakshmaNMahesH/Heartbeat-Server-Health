@@ -1,0 +1,2204 @@
+diff -ruN a/backend/app/__init__.py b/backend/app/__init__.py
+--- a/backend/app/__init__.py	2026-11-26 11:31:35.547921573 +0000
++++ b/backend/app/__init__.py	2026-11-26 11:59:37.352927764 +0000
+@@ -1,3 +1,3 @@
+ """Modern Algos Multi-Broker Heartbeat Monitoring Platform - backend package."""
+ 
+-__version__ = "2.6.0"
++__version__ = "2.7.0"
+diff -ruN a/backend/app/api/v1/clients.py b/backend/app/api/v1/clients.py
+--- a/backend/app/api/v1/clients.py	1970-01-01 00:00:00.000000000 +0000
++++ b/backend/app/api/v1/clients.py	2026-11-26 11:59:37.351347525 +0000
+@@ -0,0 +1,75 @@
++"""Client codes found in each broker's logs, and every log line of one client."""
++from __future__ import annotations
++
++from fastapi import APIRouter, Depends, Query
++from pydantic import BaseModel, Field
++from sqlalchemy.orm import Session
++
++from app.api.deps import AccessScope, get_db, get_es, require_perm
++from app.core.errors import AppError, BadRequest, NotFound
++from app.core.permissions import P_READ, P_SETTINGS_MANAGE
++from app.integrations.elasticsearch.client import ElasticsearchUnavailable, ESGateway
++from app.models import Broker, ClientCode
++from app.monitoring import log_scan
++
++router = APIRouter(tags=["Clients"])
++
++
++def _broker(db: Session, scope: AccessScope, broker_id: int) -> Broker:
++    b = db.get(Broker, broker_id)
++    if b is None or not scope.can_see_broker(b.id):
++        raise NotFound("Broker")
++    return b
++
++
++@router.get("/brokers/{broker_id}/clients", summary="Client codes seen in this broker's logs")
++def list_clients(broker_id: int, q: str | None = None, scope: AccessScope = Depends(require_perm(P_READ)),
++                 db: Session = Depends(get_db)):
++    b = _broker(db, scope, broker_id)
++    query = db.query(ClientCode).filter(ClientCode.broker_id == b.id)
++    if q:
++        query = query.filter(ClientCode.code.ilike(f"%{q.strip()}%"))
++    rows = query.order_by(ClientCode.last_seen_at.desc()).limit(2000).all()
++    return {"broker_code": b.code, "total": len(rows), "items": [
++        {"code": r.code, "applications": r.applications, "first_seen_at": r.first_seen_at.isoformat(),
++         "last_seen_at": r.last_seen_at.isoformat(), "lines": r.lines} for r in rows]}
++
++
++@router.get("/brokers/{broker_id}/clients/{code}/logs", summary="Every log line of this broker that mentions the client")
++def client_logs(broker_id: int, code: str, days: int = Query(7, ge=1, le=90), app: str | None = None,
++                scope: AccessScope = Depends(require_perm(P_READ)), db: Session = Depends(get_db),
++                es: ESGateway = Depends(get_es)):
++    b = _broker(db, scope, broker_id)
++    code = code.strip()
++    if not code or len(code) > 64:
++        raise BadRequest("Give a client code")
++    try:
++        out = log_scan.client_logs(db, es, b, code, days, app)
++    except ElasticsearchUnavailable as exc:
++        raise AppError(503, "elasticsearch_unavailable", "Elasticsearch is unavailable; logs cannot be read now") from exc
++    row = db.query(ClientCode).filter_by(broker_id=b.id, code=code).one_or_none()
++    out["known"] = row is not None
++    return out
++
++
++class PatternTestIn(BaseModel):
++    kind: str = Field(..., pattern="^(clients|versions)$")
++    pattern: str = Field(..., min_length=1, max_length=300)
++    keyword: str = Field(..., min_length=1, max_length=64)
++    hours: int = Field(24, ge=1, le=168)
++
++
++@router.post("/log-patterns/test", summary="What a client-code or version pattern finds in recent logs (admins)")
++def test_log_pattern(body: PatternTestIn, scope: AccessScope = Depends(require_perm(P_SETTINGS_MANAGE)),
++                     db: Session = Depends(get_db), es: ESGateway = Depends(get_es)):
++    import re
++    try:
++        rx = re.compile(body.pattern)
++    except re.error as exc:
++        raise BadRequest(f"Not a valid pattern: {exc}") from exc
++    if body.kind == "versions" and rx.groups < 1:
++        raise BadRequest("The version pattern needs one group ( ) around the version number")
++    try:
++        return {"items": log_scan.test_pattern(db, es, body.kind, body.pattern, body.keyword, body.hours)}
++    except ElasticsearchUnavailable as exc:
++        raise AppError(503, "elasticsearch_unavailable", "Elasticsearch is unavailable") from exc
+diff -ruN a/backend/app/api/v1/notifications.py b/backend/app/api/v1/notifications.py
+--- a/backend/app/api/v1/notifications.py	1970-01-01 00:00:00.000000000 +0000
++++ b/backend/app/api/v1/notifications.py	2026-11-26 11:59:37.351338997 +0000
+@@ -0,0 +1,118 @@
++"""Reports & alerts: history, mail check, recipients, send a report now, open resource alerts."""
++from __future__ import annotations
++
++from datetime import datetime, timezone
++
++from fastapi import APIRouter, Depends, Query, Request
++from pydantic import BaseModel, Field
++from sqlalchemy.orm import Session
++
++from app.api.deps import AccessScope, client_ip, get_db, require_perm
++from app.api.v1.server_health import get_prom
++from app.core.config import get_settings
++from app.core.errors import BadRequest, NotFound
++from app.core.permissions import P_READ, P_SETTINGS_MANAGE
++from app.integrations.prometheus.client import PromGateway
++from app.models import Broker, Notification, ResourceAlertState
++from app.monitoring.notifications import send_reports
++from app.services import email_templates as tpl
++from app.services.audit import audit
++from app.services.notify import admin_recipients, deliver, mail_status
++from app.services.settings_service import get_setting
++
++router = APIRouter(tags=["Reports & alerts"])
++
++
++def _visible_codes(db: Session, scope: AccessScope) -> set[str] | None:
++    """None = everything (administrators)."""
++    if scope.can(P_SETTINGS_MANAGE):
++        return None
++    return {b.code.upper() for b in db.query(Broker).all() if scope.can_see_broker(b.id)}
++
++
++def _row(n: Notification, body: bool = False) -> dict:
++    out = {"id": n.id, "kind": n.kind, "severity": n.severity, "broker_code": n.broker_code, "audience": n.audience,
++           "subject": n.subject, "recipients": n.recipients, "status": n.status, "error": n.error,
++           "created_at": n.created_at.isoformat(), "sent_at": n.sent_at.isoformat() if n.sent_at else None}
++    if body:
++        out["body_html"] = n.body_html
++    return out
++
++
++@router.get("/notifications", summary="Reports and alerts produced by the platform, newest first")
++def list_notifications(kind: str | None = None, broker: str | None = None, page: int = Query(1, ge=1),
++                       page_size: int = Query(50, ge=1, le=200), scope: AccessScope = Depends(require_perm(P_READ)),
++                       db: Session = Depends(get_db)):
++    q = db.query(Notification)
++    codes = _visible_codes(db, scope)
++    if codes is not None:
++        q = q.filter(Notification.audience == "BROKER", Notification.broker_code.in_(codes or {"-"}))
++    if kind:
++        q = q.filter(Notification.kind == kind.upper())
++    if broker:
++        q = q.filter(Notification.broker_code == broker.upper())
++    total = q.count()
++    rows = q.order_by(Notification.created_at.desc(), Notification.id.desc()).offset((page - 1) * page_size).limit(page_size).all()
++    return {"total": total, "items": [_row(n) for n in rows]}
++
++
++@router.get("/notifications/{nid}", summary="One report or alert, with the email as sent")
++def get_notification(nid: int, scope: AccessScope = Depends(require_perm(P_READ)), db: Session = Depends(get_db)):
++    n = db.get(Notification, nid)
++    codes = _visible_codes(db, scope)
++    if n is None or (codes is not None and (n.audience != "BROKER" or (n.broker_code or "").upper() not in codes)):
++        raise NotFound("Notification")
++    return _row(n, body=True)
++
++
++@router.get("/resource-alerts", summary="Resources above the threshold right now (open alerts)")
++def open_resource_alerts(scope: AccessScope = Depends(require_perm(P_READ)), db: Session = Depends(get_db)):
++    codes = _visible_codes(db, scope)
++    rows = db.query(ResourceAlertState).filter(ResourceAlertState.active_level.isnot(None)).all()
++    return {"items": [{"server": r.server_name, "broker_code": r.broker_code, "metric": r.metric, "item": r.item,
++                       "value": r.value, "level": r.active_level, "since": r.fired_at.isoformat() if r.fired_at else None,
++                       "peak": r.peak} for r in rows if codes is None or (r.broker_code or "").upper() in codes]}
++
++
++@router.get("/notify/config", summary="Mail status, recipients and report/alert settings (admins)")
++def notify_config(scope: AccessScope = Depends(require_perm(P_SETTINGS_MANAGE)), db: Session = Depends(get_db)):
++    keys = ["notify.admin_emails", "notify.broker_emails", "reports.enabled", "reports.times", "alerts.enabled",
++            "alerts.warning_pct", "alerts.critical_pct", "alerts.sustain_minutes", "alerts.repeat_hours",
++            "alerts.server_down"]
++    return {"mail": mail_status(), "settings": {k: get_setting(db, k) for k in keys}, "timezone": get_settings().app_timezone}
++
++
++class TestMailIn(BaseModel):
++    to: str | None = Field(None, max_length=254)
++
++
++@router.post("/notify/test", summary="Send a test email (to the given address or to the administrators)")
++def notify_test(body: TestMailIn, request: Request, scope: AccessScope = Depends(require_perm(P_SETTINGS_MANAGE)),
++                db: Session = Depends(get_db)):
++    from app.services.settings_service import _email
++    try:
++        to = [_email(body.to)] if body.to else admin_recipients(db)
++    except ValueError as exc:
++        raise BadRequest(str(exc)) from exc
++    now = datetime.now(timezone.utc)
++    subject, html, text = tpl.test_email(mail_status()["sender"] or "(not set)", now, get_settings().app_timezone)
++    n = deliver(db, kind="TEST", subject=subject, html=html, text=text, recipients=to, audience="ADMIN")
++    audit(db, scope.user, "notify.test", "notification", str(n.id), {"status": n.status}, client_ip(request))
++    db.commit()
++    return _row(n)
++
++
++class SendReportIn(BaseModel):
++    target: str = Field("ADMIN", max_length=32)   # ADMIN or a broker code
++
++
++@router.post("/reports/send-now", summary="Send the Server Health report now (admins)")
++def report_now(body: SendReportIn, request: Request, scope: AccessScope = Depends(require_perm(P_SETTINGS_MANAGE)),
++               db: Session = Depends(get_db), prom: PromGateway = Depends(get_prom)):
++    target = body.target.upper()
++    if target != "ADMIN" and not db.query(Broker).filter(Broker.code == target).first():
++        raise NotFound("Broker")
++    out = send_reports(db, prom, datetime.now(timezone.utc), only=target)
++    audit(db, scope.user, "report.send_now", "report", target, {"sent": [n.status for n in out]}, client_ip(request))
++    db.commit()
++    return {"items": [_row(n) for n in out]}
+diff -ruN a/backend/app/api/v1/versions.py b/backend/app/api/v1/versions.py
+--- a/backend/app/api/v1/versions.py	1970-01-01 00:00:00.000000000 +0000
++++ b/backend/app/api/v1/versions.py	2026-11-26 11:59:37.351355653 +0000
+@@ -0,0 +1,86 @@
++"""Application Versions: ModernAlgos production versions and each client's versions side by side."""
++from __future__ import annotations
++
++from datetime import datetime, timezone
++
++from fastapi import APIRouter, Depends, Request
++from pydantic import BaseModel, Field
++from sqlalchemy.orm import Session
++
++from app.api.deps import AccessScope, client_ip, get_db, require_perm
++from app.core.errors import NotFound
++from app.core.permissions import P_READ, P_SETTINGS_MANAGE
++from app.models import Application, AppVersion, Broker
++from app.monitoring.log_scan import current_version, record_version
++from app.services.audit import audit
++from app.services.settings_service import get_setting
++
++router = APIRouter(tags=["Application versions"])
++
++
++def _vkey(v: str) -> tuple:
++    return tuple(int(x) if x.isdigit() else 0 for x in v.split("."))
++
++
++@router.get("/versions", summary="Current version of every application at ModernAlgos and at each client")
++def versions_matrix(scope: AccessScope = Depends(require_perm(P_READ)), db: Session = Depends(get_db)):
++    ref_code = (get_setting(db, "versions.reference_broker") or "MODERNALGOS").upper()
++    brokers = [b for b in db.query(Broker).order_by(Broker.name).all() if scope.can_see_broker(b.id) or b.code.upper() == ref_code]
++    ref = next((b for b in brokers if b.code.upper() == ref_code), None)
++    cols = ([ref] if ref else []) + [b for b in brokers if b is not ref and scope.can_see_broker(b.id)]
++    names = {a.name for a in db.query(Application.name).filter(Application.broker_id.in_([b.id for b in cols])).all()}
++    names |= {v.application_name for v in db.query(AppVersion.application_name).filter(AppVersion.broker_id.in_([b.id for b in cols])).distinct()}
++    apps_at = {(a.broker_id, a.name) for a in db.query(Application.broker_id, Application.name).all()}
++    rows = []
++    for name in sorted(names, key=str.lower):
++        cells = {}
++        for b in cols:
++            cur = current_version(db, b.id, name)
++            cells[b.code] = None if cur is None else {"version": cur.version, "since": cur.first_seen_at.isoformat(),
++                                                      "last_seen": cur.last_seen_at.isoformat(), "source": cur.source}
++            if cur is None and (b.id, name) in apps_at:
++                cells[b.code] = {"version": None, "runs": True}
++        ref_v = (cells.get(ref.code) or {}).get("version") if ref else None
++        for b in cols:
++            c = cells.get(b.code)
++            if c and c.get("version") and ref_v and b is not ref:
++                c["vs_reference"] = "same" if c["version"] == ref_v else ("behind" if _vkey(c["version"]) < _vkey(ref_v) else "ahead")
++        if any(c for c in cells.values()):
++            rows.append({"application": name, "cells": cells})
++    return {"reference": ref.code if ref else None,
++            "columns": [{"code": b.code, "name": b.name, "reference": b is ref} for b in cols], "rows": rows}
++
++
++@router.get("/versions/history", summary="Every version an application had at one broker")
++def version_history(broker: str, application: str, scope: AccessScope = Depends(require_perm(P_READ)),
++                    db: Session = Depends(get_db)):
++    b = db.query(Broker).filter(Broker.code == broker.upper()).first()
++    ref_code = (get_setting(db, "versions.reference_broker") or "MODERNALGOS").upper()
++    if b is None or not (scope.can_see_broker(b.id) or b.code.upper() == ref_code):
++        raise NotFound("Broker")
++    rows = (db.query(AppVersion).filter_by(broker_id=b.id, application_name=application)
++            .order_by(AppVersion.first_seen_at.desc(), AppVersion.id.desc()).all())
++    return {"broker_code": b.code, "application": application, "items": [
++        {"version": r.version, "source": r.source, "from": r.first_seen_at.isoformat(), "last_seen": r.last_seen_at.isoformat(),
++         "recorded_by": r.recorded_by, "note": r.note, "sample": r.sample} for r in rows]}
++
++
++class VersionIn(BaseModel):
++    broker_code: str = Field(..., max_length=32)
++    application: str = Field(..., min_length=1, max_length=255)
++    version: str = Field(..., min_length=1, max_length=64, pattern=r"^\s*[vV]?\d+(\.\d+){0,3}([-+ ._]?[A-Za-z0-9]+)*\s*$")
++    note: str | None = Field(None, max_length=255)
++
++
++@router.post("/versions", summary="Record a deployed version by hand (admins)")
++def add_version(body: VersionIn, request: Request, scope: AccessScope = Depends(require_perm(P_SETTINGS_MANAGE)),
++                db: Session = Depends(get_db)):
++    b = db.query(Broker).filter(Broker.code == body.broker_code.upper()).first()
++    if b is None:
++        raise NotFound("Broker")
++    added = record_version(db, b, body.application.strip(), body.version.strip(), datetime.now(timezone.utc),
++                           source="MANUAL", user=scope.user.username, note=(body.note or "").strip() or None)
++    audit(db, scope.user, "version.record", "application", f"{b.code}/{body.application}",
++          {"version": body.version, "new": added}, client_ip(request))
++    db.commit()
++    return {"recorded": added}
+diff -ruN a/backend/app/core/config.py b/backend/app/core/config.py
+--- a/backend/app/core/config.py	2026-11-26 11:31:35.548585278 +0000
++++ b/backend/app/core/config.py	2026-11-26 11:59:37.351633303 +0000
+@@ -60,6 +60,15 @@
+     prometheus_password: str = ""
+     prometheus_verify_certs: bool = True
+     prometheus_timeout_seconds: int = 10
++    # Outgoing mail for Server Health reports and resource alerts (the existing error emailer is separate).
++    # Password stays in .env on the server; it is never stored in the database or sent to the browser.
++    smtp_host: str = ""
++    smtp_port: int = 587
++    smtp_security: str = "starttls"   # starttls | ssl | none
++    smtp_username: str = ""
++    smtp_password: str = ""
++    smtp_from: str = ""
++    smtp_timeout_seconds: int = 20
+     es_url: str = "http://127.0.0.1:9200"
+     es_username: str = ""
+     es_password: str = ""
+diff -ruN a/backend/app/main.py b/backend/app/main.py
+--- a/backend/app/main.py	2026-11-26 11:31:35.547563664 +0000
++++ b/backend/app/main.py	2026-11-26 11:59:37.352829712 +0000
+@@ -29,7 +29,10 @@
+     settings,
+     sources,
+     stream,
++    clients,
++    notifications,
+     server_health,
++    versions,
+     users,
+ )
+ from app.core.config import get_settings
+@@ -161,7 +164,7 @@
+     app.add_middleware(SecurityHeaders)
+     v1 = APIRouter(prefix="/api/v1")
+     for module in (auth, health, sources, brokers, hosts, applications, discovery, monitoring, alerts, users,
+-                   settings, stream, server_health):
++                   settings, stream, server_health, notifications, clients, versions):
+         v1.include_router(module.router)
+     app.include_router(v1)
+     if s.frontend_dist:
+diff -ruN a/backend/app/models/__init__.py b/backend/app/models/__init__.py
+--- a/backend/app/models/__init__.py	2026-11-26 11:31:35.548309379 +0000
++++ b/backend/app/models/__init__.py	2026-11-26 11:59:37.351773297 +0000
+@@ -2,15 +2,19 @@
+ from app.models.entities import (  # noqa: F401
+     Alert,
+     Application,
++    AppVersion,
+     AuditLog,
+     Broker,
+     BrokerSource,
++    ClientCode,
+     DiscoveryRecord,
+     HeartbeatEvent,
+     HeartbeatState,
+     Host,
+     HostSourceMapping,
+     MonitoringSchedule,
++    Notification,
++    ResourceAlertState,
+     Role,
+     ScanRun,
+     SourceInvestigation,
+diff -ruN a/backend/app/models/entities.py b/backend/app/models/entities.py
+--- a/backend/app/models/entities.py	2026-11-26 11:31:35.548320830 +0000
++++ b/backend/app/models/entities.py	2026-11-26 11:59:37.351758954 +0000
+@@ -414,6 +414,76 @@
+ 
+ 
+ 
++# ---------------------------------------------------- notifications (reports & alerts)
++class Notification(Base):
++    """Every report or alert the platform produced, whether or not the mail could be sent."""
++    __tablename__ = "notifications"
++    __table_args__ = (Index("ix_notifications_created_at", "created_at"),)
++    id: Mapped[int] = mapped_column(Integer, primary_key=True)
++    kind: Mapped[str] = mapped_column(String(16), nullable=False, index=True)      # REPORT | ALERT | RESOLVED | TEST
++    severity: Mapped[str | None] = mapped_column(String(16))                       # WARNING | CRITICAL
++    broker_code: Mapped[str | None] = mapped_column(String(32), index=True)       # NULL = administrators
++    audience: Mapped[str] = mapped_column(String(16), nullable=False, default="ADMIN")  # BROKER | ADMIN
++    subject: Mapped[str] = mapped_column(String(255), nullable=False)
++    body_html: Mapped[str] = mapped_column(Text, nullable=False, default="")
++    body_text: Mapped[str] = mapped_column(Text, nullable=False, default="")
++    recipients: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
++    status: Mapped[str] = mapped_column(String(24), nullable=False, default="PENDING")  # SENT | FAILED | NO_RECIPIENTS | MAIL_NOT_CONFIGURED
++    error: Mapped[str | None] = mapped_column(Text)
++    details: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
++    created_at: Mapped[datetime] = mapped_column(TS, nullable=False, default=utcnow)
++    sent_at: Mapped[datetime | None] = mapped_column(TS)
++
++
++class ResourceAlertState(Base):
++    """Current state of one watched value (a server's CPU, RAM, page file, cache or one drive)."""
++    __tablename__ = "resource_alert_states"
++    key: Mapped[str] = mapped_column(String(160), primary_key=True)               # server_id|metric|item
++    server_id: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
++    server_name: Mapped[str] = mapped_column(String(128), nullable=False)
++    broker_code: Mapped[str | None] = mapped_column(String(32))
++    metric: Mapped[str] = mapped_column(String(16), nullable=False)
++    item: Mapped[str | None] = mapped_column(String(128))
++    value: Mapped[float | None] = mapped_column()
++    level: Mapped[str] = mapped_column(String(16), nullable=False, default="OK")    # OK | WARNING | CRITICAL (now)
++    above_since: Mapped[datetime | None] = mapped_column(TS)
++    active_level: Mapped[str | None] = mapped_column(String(16))                   # level last notified, NULL = no open alert
++    fired_at: Mapped[datetime | None] = mapped_column(TS)
++    last_notified_at: Mapped[datetime | None] = mapped_column(TS)
++    peak: Mapped[float | None] = mapped_column()
++    updated_at: Mapped[datetime] = mapped_column(TS, nullable=False, default=utcnow)
++
++
++# ----------------------------------------------------------- client codes & versions
++class ClientCode(Base):
++    """A client code seen in a broker's logs (e.g. A124468), with where and when."""
++    __tablename__ = "client_codes"
++    __table_args__ = (UniqueConstraint("broker_id", "code", name="uq_client_codes_broker_code"),)
++    id: Mapped[int] = mapped_column(Integer, primary_key=True)
++    broker_id: Mapped[int] = mapped_column(ForeignKey("brokers.id", ondelete="CASCADE"), nullable=False, index=True)
++    code: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
++    applications: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
++    first_seen_at: Mapped[datetime] = mapped_column(TS, nullable=False)
++    last_seen_at: Mapped[datetime] = mapped_column(TS, nullable=False)
++    lines: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
++
++
++class AppVersion(Base):
++    """One version of one application at one broker; a new row each time the version changes."""
++    __tablename__ = "app_versions"
++    __table_args__ = (Index("ix_app_versions_broker_app", "broker_id", "application_name"),)
++    id: Mapped[int] = mapped_column(Integer, primary_key=True)
++    broker_id: Mapped[int] = mapped_column(ForeignKey("brokers.id", ondelete="CASCADE"), nullable=False)
++    application_name: Mapped[str] = mapped_column(String(255), nullable=False)
++    version: Mapped[str] = mapped_column(String(64), nullable=False)
++    source: Mapped[str] = mapped_column(String(16), nullable=False, default="LOG")  # LOG | MANUAL
++    first_seen_at: Mapped[datetime] = mapped_column(TS, nullable=False)
++    last_seen_at: Mapped[datetime] = mapped_column(TS, nullable=False)
++    recorded_by: Mapped[str | None] = mapped_column(String(64))
++    note: Mapped[str | None] = mapped_column(String(255))
++    sample: Mapped[str | None] = mapped_column(String(300))
++
++
+ # ------------------------------------------------------------------- operations
+ class AuditLog(Base):
+     __tablename__ = "audit_logs"
+diff -ruN a/backend/app/monitoring/log_scan.py b/backend/app/monitoring/log_scan.py
+--- a/backend/app/monitoring/log_scan.py	1970-01-01 00:00:00.000000000 +0000
++++ b/backend/app/monitoring/log_scan.py	2026-11-26 11:59:37.352416892 +0000
+@@ -0,0 +1,262 @@
++"""Client codes and application versions, read from each broker's existing logs (read-only).
++
++* Client codes: log lines that contain `clients.keyword` ("clientcode") are read and every token
++  matching `clients.pattern` (1-2 capital letters + 5-8 digits, e.g. A124468) is recorded per broker
++  with the applications that logged it, first/last seen and number of lines.
++* Versions: log lines that contain `versions.keyword` ("version") are read and the first group of
++  `versions.pattern` is taken as the application's version; a new history row is written whenever an
++  application's version changes.
++* Only new lines are read on each run (a time cursor per broker); the first run reads the last
++  `discovery.lookback_minutes` (7 days). At most MAX_LINES lines are read per broker per run.
++* Searching a client's logs asks Elasticsearch directly, so it also finds lines older than the scan.
++"""
++from __future__ import annotations
++
++import logging
++import re
++from dataclasses import dataclass
++from datetime import datetime, timedelta
++
++from sqlalchemy.orm import Session
++
++from app.core.config import get_settings
++from app.integrations.elasticsearch.client import ESGateway, scrub
++from app.integrations.elasticsearch.fields import FieldInfo, first_scalar, get_path, parse_es_time, time_range_filter
++from app.models import AppVersion, Broker, ClientCode, WorkerStatus
++from app.monitoring.engine import HeartbeatEngine
++from app.services.settings_service import get_setting
++
++logger = logging.getLogger("logscan")
++PAGE = 1000
++MAX_LINES = 20_000
++CURSOR_ROW = "logscan-cursor"
++_resolvers: dict[int, HeartbeatEngine] = {}
++
++
++@dataclass
++class Scope:
++    pattern: str
++    ts: FieldInfo
++    app: FieldInfo | None
++    msg: FieldInfo
++    filters: list[dict]
++
++
++def _resolver(es: ESGateway) -> HeartbeatEngine:
++    eng = _resolvers.get(id(es))
++    if eng is None:
++        _resolvers.clear()
++        eng = _resolvers[id(es)] = HeartbeatEngine(None, es)  # type: ignore[arg-type]  # only .resolve() is used
++    return eng
++
++
++def broker_scopes(es: ESGateway, broker: Broker) -> list[Scope]:
++    """Where a broker's logs are: one entry per enabled source (index pattern + field names)."""
++    out = []
++    for src in broker.sources:
++        if not src.enabled:
++            continue
++        overrides = {k: v for k, v in {**get_settings().field_overrides, "application": src.application_field or "",
++                                        "message": src.message_field or "", "timestamp": src.timestamp_field or ""}.items() if v}
++        resolved, merged = _resolver(es).resolve(src.index_pattern, overrides)
++        ts, msg = resolved.get("timestamp"), resolved.get("message")
++        if ts is None or msg is None:
++            continue
++        filters: list[dict] = []
++        if src.identity_field:
++            info = merged.get(src.identity_field)
++            if info is None:
++                continue
++            filters.append({"term": {info.agg_field: src.identity_value}} if info.agg_field
++                           else {"match_phrase": {info.field: src.identity_value}})
++        out.append(Scope(src.index_pattern, ts, resolved.get("application"), msg, filters))
++    return out
++
++
++def contains(info: FieldInfo, word: str) -> dict:
++    """Lines whose message contains the word (text field: phrase match; keyword field: wildcard)."""
++    if info.type == "text":
++        return {"match_phrase": {info.field: word}}
++    return {"wildcard": {info.agg_field or info.field: {"value": f"*{word}*", "case_insensitive": True}}}
++
++
++def _lines(es: ESGateway, sc: Scope, word: str, since: datetime, until: datetime, limit: int = MAX_LINES):
++    """Matching lines newest first: (time, application, message)."""
++    q = {"bool": {"filter": [*sc.filters, time_range_filter(sc.ts.field, since, until), contains(sc.msg, word)]}}
++    src_fields = [sc.ts.field, sc.msg.field] + ([sc.app.field] if sc.app else [])
++    body: dict = {"size": PAGE, "track_total_hits": False, "_source": src_fields, "query": q,
++                  "sort": [{sc.ts.field: {"order": "desc"}}, {"_doc": {"order": "desc"}}]}
++    got = 0
++    while got < limit:
++        hits = es.search(sc.pattern, body).get("hits", {}).get("hits", [])
++        for h in hits:
++            s = h.get("_source", {})
++            t = parse_es_time(get_path(s, sc.ts.field))
++            app = first_scalar(get_path(s, sc.app.field)) if sc.app else None
++            text = first_scalar(get_path(s, sc.msg.field))
++            if t is not None and text is not None:
++                yield t, (str(app) if app is not None else None), str(text)
++        got += len(hits)
++        if len(hits) < PAGE or "sort" not in (hits[-1] if hits else {}):
++            return
++        body["search_after"] = hits[-1]["sort"]
++
++
++# --------------------------------------------------------------- scanning
++def _cursor(db: Session) -> WorkerStatus:
++    row = db.get(WorkerStatus, CURSOR_ROW)
++    if row is None:
++        row = WorkerStatus(name=CURSOR_ROW, status="RUNNING", details={})
++        db.add(row)
++    return row
++
++
++def scan_all(db: Session, es: ESGateway, now: datetime) -> dict:
++    clients_on, versions_on = bool(get_setting(db, "clients.enabled")), bool(get_setting(db, "versions.enabled"))
++    if not clients_on and not versions_on:
++        return {"enabled": False}
++    lookback = timedelta(minutes=int(get_setting(db, "discovery.lookback_minutes") or 10080))
++    until = now - timedelta(seconds=30)                    # leave room for late-arriving lines
++    row = _cursor(db)
++    cur = dict(row.details or {})
++    stats = {"clients": 0, "versions": 0, "brokers": 0}
++    for broker in db.query(Broker).filter(Broker.enabled.is_(True)).all():
++        try:
++            scopes = broker_scopes(es, broker)
++        except Exception as exc:  # noqa: BLE001
++            logger.warning("Log scan: fields for %s not available: %s", broker.code, scrub(str(exc))[:200])
++            continue
++        stats["brokers"] += 1
++        for kind, on in (("clients", clients_on), ("versions", versions_on)):
++            if not on:
++                continue
++            key = f"{kind}:{broker.code}"
++            since = parse_es_time(cur.get(key)) or (now - lookback)
++            n = 0
++            for sc in scopes:
++                n += (_scan_clients if kind == "clients" else _scan_versions)(db, es, broker, sc, since, until)
++            stats[kind] += n
++            cur[key] = until.isoformat()
++    row.details = cur
++    row.last_success_at = now
++    db.flush()
++    return stats
++
++
++def _scan_clients(db: Session, es: ESGateway, broker: Broker, sc: Scope, since: datetime, until: datetime) -> int:
++    rx = re.compile(get_setting(db, "clients.pattern"))
++    word = get_setting(db, "clients.keyword") or "clientcode"
++    found: dict[str, dict] = {}
++    for t, app, text in _lines(es, sc, word, since, until):
++        for code in set(rx.findall(text)):
++            code = code if isinstance(code, str) else code[0]
++            f = found.setdefault(code, {"first": t, "last": t, "apps": set(), "n": 0})
++            f["first"], f["last"] = min(f["first"], t), max(f["last"], t)
++            f["n"] += 1
++            if app:
++                f["apps"].add(app)
++    for code, f in found.items():
++        row = db.query(ClientCode).filter_by(broker_id=broker.id, code=code).one_or_none()
++        if row is None:
++            row = ClientCode(broker_id=broker.id, code=code, applications=[], first_seen_at=f["first"],
++                             last_seen_at=f["last"], lines=0)
++            db.add(row)
++        row.first_seen_at = min(row.first_seen_at, f["first"])
++        row.last_seen_at = max(row.last_seen_at, f["last"])
++        row.lines += f["n"]
++        row.applications = sorted(set(row.applications or []) | f["apps"])
++    db.flush()
++    return len(found)
++
++
++def _scan_versions(db: Session, es: ESGateway, broker: Broker, sc: Scope, since: datetime, until: datetime) -> int:
++    rx = re.compile(get_setting(db, "versions.pattern"))
++    word = get_setting(db, "versions.keyword") or "version"
++    events = []
++    for t, app, text in _lines(es, sc, word, since, until):
++        m = rx.search(text)
++        if m and app:
++            events.append((t, app, m.group(1), text))
++    changes = 0
++    for t, app, version, text in sorted(events):              # oldest first, so history is in order
++        if record_version(db, broker, app, version, t, source="LOG", sample=text[:300]):
++            changes += 1
++    db.flush()
++    return changes
++
++
++def current_version(db: Session, broker_id: int, app: str) -> AppVersion | None:
++    return (db.query(AppVersion).filter_by(broker_id=broker_id, application_name=app)
++            .order_by(AppVersion.first_seen_at.desc(), AppVersion.id.desc()).first())
++
++
++def record_version(db: Session, broker: Broker, app: str, version: str, when: datetime, *, source: str,
++                   sample: str | None = None, user: str | None = None, note: str | None = None) -> bool:
++    """Returns True when this is a new version for the application (a history row was added)."""
++    cur = current_version(db, broker.id, app)
++    if cur is not None and cur.version == version:
++        cur.last_seen_at = max(cur.last_seen_at, when)
++        return False
++    if cur is not None and source == "LOG" and when < cur.first_seen_at:
++        return False                                          # an older line than what we already know
++    db.add(AppVersion(broker_id=broker.id, application_name=app, version=version, source=source,
++                      first_seen_at=when, last_seen_at=when, recorded_by=user, note=note, sample=sample))
++    db.flush()
++    return True
++
++
++# ----------------------------------------------------------- client logs
++def client_logs(db: Session, es: ESGateway, broker: Broker, code: str, days: int, app: str | None, limit: int = 300) -> dict:
++    """Every log line of one broker that mentions the client code (newest first), plus counts per application."""
++    now = datetime.now().astimezone()
++    since = now - timedelta(days=days)
++    lines, per_app = [], {}
++    for sc in broker_scopes(es, broker):
++        q = {"bool": {"filter": [*sc.filters, time_range_filter(sc.ts.field, since, now), contains(sc.msg, code)]}}
++        if app and sc.app:
++            q["bool"]["filter"].append({"term": {sc.app.agg_field: app}} if sc.app.agg_field
++                                       else {"match_phrase": {sc.app.field: app}})
++        body = {"size": limit, "track_total_hits": True, "query": q,
++                "_source": [sc.ts.field, sc.msg.field] + ([sc.app.field] if sc.app else []),
++                "sort": [{sc.ts.field: {"order": "desc"}}]}
++        if sc.app and sc.app.agg_field:
++            body["aggs"] = {"apps": {"terms": {"field": sc.app.agg_field, "size": 50}}}
++        r = es.search(sc.pattern, body)
++        for b in r.get("aggregations", {}).get("apps", {}).get("buckets", []):
++            per_app[b["key"]] = per_app.get(b["key"], 0) + b["doc_count"]
++        for h in r.get("hits", {}).get("hits", []):
++            s = h.get("_source", {})
++            t = parse_es_time(get_path(s, sc.ts.field))
++            a = first_scalar(get_path(s, sc.app.field)) if sc.app else None
++            m = first_scalar(get_path(s, sc.msg.field))
++            lines.append({"time": t.isoformat() if t else None, "application": a, "message": str(m)[:1000] if m is not None else None})
++    lines.sort(key=lambda x: x["time"] or "", reverse=True)
++    return {"code": code, "days": days, "applications": [{"name": k, "lines": v} for k, v in
++                                                         sorted(per_app.items(), key=lambda kv: -kv[1])],
++            "lines": lines[:limit]}
++
++
++def test_pattern(db: Session, es: ESGateway, kind: str, pattern: str, keyword: str, hours: int = 24) -> list[dict]:
++    """What a pattern would find in the last hours of each broker's logs (for the Test button)."""
++    rx = re.compile(pattern)
++    now = datetime.now().astimezone()
++    out = []
++    for broker in db.query(Broker).filter(Broker.enabled.is_(True)).order_by(Broker.code).all():
++        found: dict[str, int] = {}
++        sample = None
++        for sc in broker_scopes(es, broker):
++            for _t, app, text in _lines(es, sc, keyword, now - timedelta(hours=hours), now, limit=2000):
++                if kind == "clients":
++                    for c in set(rx.findall(text)):
++                        c = c if isinstance(c, str) else c[0]
++                        found[c] = found.get(c, 0) + 1
++                        sample = sample or text[:300]
++                else:
++                    m = rx.search(text)
++                    if m:
++                        label = f"{app or '?'} {m.group(1)}"
++                        found[label] = found.get(label, 0) + 1
++                        sample = sample or text[:300]
++        out.append({"broker": broker.code, "name": broker.name, "found": sorted(found, key=lambda k: -found[k])[:30],
++                    "count": len(found), "sample": sample})
++    return out
+diff -ruN a/backend/app/monitoring/notifications.py b/backend/app/monitoring/notifications.py
+--- a/backend/app/monitoring/notifications.py	1970-01-01 00:00:00.000000000 +0000
++++ b/backend/app/monitoring/notifications.py	2026-11-26 11:59:37.352427898 +0000
+@@ -0,0 +1,233 @@
++"""Scheduled Server Health reports and resource usage alerts.
++
++Reports: at each time in `reports.times` (default 08:30 and 17:30, platform time zone) every broker
++that has servers or applications gets a report for its own servers and applications, and the
++administrators get one combined report. A report slot is sent once; after a restart a slot is
++still sent if it is less than 2 hours late.
++
++Alerts: every minute each server's CPU, memory, page file, cache memory and every drive is compared
++with `alerts.warning_pct` (75 %) and `alerts.critical_pct` (90 %). An alert is sent only after the
++value has stayed above the threshold for `alerts.sustain_minutes` (5); a higher level is sent at
++once when it is reached; while it stays high a reminder goes out every `alerts.repeat_hours` (4);
++when it falls 5 points below the warning threshold a "back to normal" message is sent.
++A server that stops reporting to Prometheus is alerted the same way (`alerts.server_down`).
++"""
++from __future__ import annotations
++
++import logging
++from datetime import datetime, timedelta
++from zoneinfo import ZoneInfo
++
++from sqlalchemy.orm import Session
++
++from app.core.config import get_settings
++from app.integrations.prometheus.client import PromGateway
++from app.models import Broker, Notification, ResourceAlertState
++from app.monitoring import server_health as sh
++from app.services import email_templates as tpl
++from app.services.live import build_snapshot
++from app.services.notify import admin_recipients, broker_recipients, deliver
++from app.services.settings_service import get_setting
++
++logger = logging.getLogger("notifications")
++HYSTERESIS = 5.0          # percentage points below the warning threshold before "back to normal"
++LATE_GRACE = timedelta(hours=2)
++RANK = {"OK": 0, "WARNING": 1, "CRITICAL": 2}
++
++
++def _tz() -> str:
++    return get_settings().app_timezone
++
++
++# ------------------------------------------------------------------- reports
++def due_report_slots(db: Session, now: datetime) -> list[str]:
++    """Report slots (e.g. '2026-11-26 08:30') that are due now and not sent yet."""
++    if not get_setting(db, "reports.enabled"):
++        return []
++    tz = ZoneInfo(_tz())
++    local = now.astimezone(tz)
++    out = []
++    for hhmm in str(get_setting(db, "reports.times") or "").split(","):
++        hhmm = hhmm.strip()
++        if not hhmm:
++            continue
++        h, m = (int(x) for x in hhmm.split(":"))
++        slot_time = local.replace(hour=h, minute=m, second=0, microsecond=0)
++        if not (slot_time <= local < slot_time + LATE_GRACE):
++            continue
++        slot = slot_time.strftime("%Y-%m-%d %H:%M")
++        sent = db.query(Notification.id).filter(Notification.kind == "REPORT").filter(
++            Notification.details["slot"].as_string() == slot).first()
++        if not sent:
++            out.append(slot)
++    return out
++
++
++def _slot_label(slot: str) -> str:
++    h = int(slot[11:13])
++    return "Morning" if h < 12 else "Afternoon" if h < 16 else "Evening"
++
++
++def send_reports(db: Session, prom: PromGateway | None, now: datetime, slot: str | None = None,
++                 only: str | None = None) -> list[Notification]:
++    """Build and send one report per broker plus the combined administrator report.
++
++    only='ADMIN' or a broker code limits it (used by "Send now" in the platform)."""
++    tz = _tz()
++    slot = slot or now.astimezone(ZoneInfo(tz)).strftime("%Y-%m-%d %H:%M")
++    label = _slot_label(slot) if only is None else "On request"
++    warn = float(get_setting(db, "alerts.warning_pct") or 75)
++    crit = float(get_setting(db, "alerts.critical_pct") or 90)
++    servers: list[dict] = []
++    prom_error = None
++    if prom is not None:
++        try:
++            servers = sh.overview_health(db, prom, None, "1h")["servers"]
++        except Exception as exc:  # noqa: BLE001 - a Prometheus outage must not stop the heartbeat part
++            prom_error = str(exc)[:200]
++    brokers = {b.code.upper(): b for b in db.query(Broker).all()}
++    for s in servers:
++        b = brokers.get((s.get("broker_code") or "").upper())
++        s["broker_name"] = b.name if b else None
++        s.pop("series", None)
++    snap = build_snapshot(db, None)
++    hb = []
++    for b in snap["brokers"]:
++        down_apps = sorted(a["name"] for a in snap["applications"] if a["broker_id"] == b["id"] and a["status"] == "DOWN")
++        hb.append({"code": b["code"], "name": b["name"], "total": b["total"], "up": b.get("up", 0),
++                   "down": b.get("down", 0), "down_apps": down_apps})
++    open_by_broker: dict[str | None, int] = {}
++    for st in db.query(ResourceAlertState).filter(ResourceAlertState.active_level.isnot(None)).all():
++        open_by_broker[st.broker_code] = open_by_broker.get(st.broker_code, 0) + 1
++    out = []
++    details = {"slot": slot, "prometheus_error": prom_error} if prom_error else {"slot": slot}
++    if only in (None, "ADMIN"):
++        subject, html, text = tpl.report_email(label=label, audience_name="All brokers", now=now, tz=tz, servers=servers,
++                                               brokers=hb, warn=warn, crit=crit, open_alerts=sum(open_by_broker.values()))
++        out.append(deliver(db, kind="REPORT", subject=subject, html=html, text=text, recipients=admin_recipients(db),
++                           audience="ADMIN", details=details))
++    for b in hb:
++        if only not in (None, b["code"]):
++            continue
++        mine = [s for s in servers if (s.get("broker_code") or "").upper() == b["code"].upper()]
++        if not mine and not b["total"]:
++            continue
++        subject, html, text = tpl.report_email(label=label, audience_name=b["name"], now=now, tz=tz, servers=mine,
++                                               brokers=[b], warn=warn, crit=crit,
++                                               open_alerts=open_by_broker.get(b["code"].upper(), 0))
++        out.append(deliver(db, kind="REPORT", subject=subject, html=html, text=text,
++                           recipients=broker_recipients(db, b["code"]), broker_code=b["code"], audience="BROKER",
++                           details=details))
++    return out
++
++
++# -------------------------------------------------------------------- alerts
++def _watched(s: dict) -> list[tuple[str, str | None, float | None]]:
++    """(metric, item, value %) for one server."""
++    mem = s.get("memory") or {}
++    cache_pct = None
++    if mem.get("cached_bytes") is not None and mem.get("total_bytes"):
++        cache_pct = round(100 * mem["cached_bytes"] / mem["total_bytes"], 1)
++    out = [("cpu", None, s.get("cpu_pct")), ("memory", None, mem.get("used_pct")),
++           ("pagefile", None, (s.get("swap") or {}).get("used_pct")), ("cache", None, cache_pct)]
++    out += [("disk", d["name"], d.get("used_pct")) for d in s.get("disks", [])]
++    return out
++
++
++def evaluate_alerts(db: Session, prom: PromGateway, now: datetime) -> dict:
++    if not get_setting(db, "alerts.enabled"):
++        return {"enabled": False}
++    warn = float(get_setting(db, "alerts.warning_pct") or 75)
++    crit = max(warn, float(get_setting(db, "alerts.critical_pct") or 90))
++    sustain = timedelta(minutes=int(get_setting(db, "alerts.sustain_minutes") or 5))
++    repeat = timedelta(hours=int(get_setting(db, "alerts.repeat_hours") or 4))
++    watch_down = bool(get_setting(db, "alerts.server_down"))
++    servers = sh.overview_health(db, prom, None, "1h")["servers"]
++    brokers = {b.code.upper(): b.name for b in db.query(Broker).all()}
++    states = {st.key: st for st in db.query(ResourceAlertState).all()}
++    seen, sent = set(), 0
++    for s in servers:
++        code = (s.get("broker_code") or "").upper() or None
++        items = [] if not s.get("up") else _watched(s)
++        if watch_down:
++            items.append(("status", None, None))
++        for metric, item, value in items:
++            if metric != "status" and value is None:
++                continue
++            key = f"{s['id']}|{metric}|{item or ''}"[:160]
++            seen.add(key)
++            st = states.get(key)
++            if st is None:
++                st = ResourceAlertState(key=key, server_id=s["id"], server_name=s["name"], metric=metric, item=item,
++                                        level="OK", updated_at=now)
++                db.add(st)
++                states[key] = st
++            st.server_name, st.broker_code, st.updated_at = s["name"], code, now
++            if metric == "status":
++                level = "OK" if s.get("up") else "CRITICAL"
++                st.value = None
++            else:
++                st.value = value
++                level = "CRITICAL" if value >= crit else "WARNING" if value >= warn else "OK"
++            st.level = level
++            ctx = dict(server=s["name"], host_name=s.get("host_name"), broker=brokers.get(code or ""),
++                       metric=metric, item=item, now=now, tz=_tz())
++            if level != "OK":
++                st.above_since = st.above_since or now
++                st.peak = max(st.peak or 0, value or 0) if metric != "status" else None
++                threshold = crit if level == "CRITICAL" else warn
++                held = now - st.above_since >= sustain
++                if st.active_level is None and held:
++                    reminder = False
++                elif st.active_level is not None and RANK[level] > RANK[st.active_level]:
++                    reminder = False                                     # escalation: send at once
++                elif st.active_level is not None and st.last_notified_at and now - st.last_notified_at >= repeat:
++                    reminder = True
++                else:
++                    continue
++                subject, html, text = tpl.alert_email(level=level, value=value, threshold=threshold,
++                                                      above_since=st.above_since, peak=st.peak, reminder=reminder,
++                                                      extra=_extra(s, metric), **ctx)
++                _send_pair(db, code, "ALERT", level, subject, html, text, {"key": key, "value": value, "level": level})
++                st.active_level, st.last_notified_at = level, now
++                st.fired_at = st.fired_at if reminder or st.fired_at else now
++                sent += 1
++            else:
++                recovered = metric == "status" or value < warn - HYSTERESIS
++                if st.active_level is not None and recovered:
++                    subject, html, text = tpl.resolved_email(value=value, threshold=warn, fired_at=st.fired_at,
++                                                             peak=st.peak, **ctx)
++                    _send_pair(db, code, "RESOLVED", None, subject, html, text, {"key": key, "value": value})
++                    sent += 1
++                    st.active_level = st.fired_at = st.last_notified_at = st.peak = None
++                    st.above_since = None
++                elif st.active_level is None:
++                    st.above_since = None
++                    st.peak = None
++    for key, st in states.items():          # a drive or server that disappeared: forget quietly
++        if key not in seen and st.active_level is None:
++            db.delete(st)
++    db.flush()
++    return {"servers": len(servers), "notifications": sent,
++            "open": sum(1 for st in states.values() if st.active_level)}
++
++
++def _extra(s: dict, metric: str) -> list[tuple[str, str]]:
++    mem = s.get("memory") or {}
++    if metric == "memory":
++        return [("Memory", f"{tpl.fmt_bytes(mem.get('used_bytes'))} used of {tpl.fmt_bytes(mem.get('total_bytes'))} "
++                           f"({tpl.fmt_bytes(mem.get('available_bytes'))} available)")]
++    if metric == "pagefile":
++        sw = s.get("swap") or {}
++        return [("Page file", f"{tpl.fmt_bytes(sw.get('used_bytes'))} used of {tpl.fmt_bytes(sw.get('total_bytes'))}")]
++    if metric == "cpu":
++        return [("Processor queue / load", str(s.get("queue") if s.get("queue") is not None else "—"))]
++    return []
++
++
++def _send_pair(db: Session, code: str | None, kind: str, severity: str | None, subject: str, html: str, text: str,
++               details: dict) -> None:
++    """Broker contacts and administrators get the message (each address once)."""
++    to = broker_recipients(db, code) + admin_recipients(db)
++    deliver(db, kind=kind, severity=severity, subject=subject, html=html, text=text, recipients=to,
++            broker_code=code, audience="BROKER" if code else "ADMIN", details=details)
+diff -ruN a/backend/app/services/email_templates.py b/backend/app/services/email_templates.py
+--- a/backend/app/services/email_templates.py	1970-01-01 00:00:00.000000000 +0000
++++ b/backend/app/services/email_templates.py	2026-11-26 11:59:37.352071448 +0000
+@@ -0,0 +1,217 @@
++"""Email layouts for alerts, recovery messages and the Server Health reports.
++
++All in one place so the layout can be changed to the company's preferred format without touching
++the monitoring logic. Inline styles only (mail programs ignore <style> blocks); widths fit phones.
++"""
++from __future__ import annotations
++
++from datetime import datetime
++from html import escape
++from zoneinfo import ZoneInfo
++
++NAVY, INK, MUTED, LINE, BG = "#0c2340", "#1b2533", "#5d6b7e", "#dfe5ee", "#f4f6f9"
++LEVEL = {"OK": ("#14804a", "#e3f5ea", "OK"), "WARNING": ("#9a6200", "#fff3d6", "WARNING"),
++         "CRITICAL": ("#b3261e", "#fde7e6", "CRITICAL"), "RESOLVED": ("#14804a", "#e3f5ea", "RESOLVED"),
++         "DOWN": ("#b3261e", "#fde7e6", "DOWN"), "UP": ("#14804a", "#e3f5ea", "UP")}
++METRIC = {"cpu": "CPU", "memory": "Memory (RAM)", "pagefile": "Page file", "cache": "Cache memory",
++          "disk": "Disk", "status": "Server status"}
++
++
++def fmt_time(t: datetime | None, tz: str) -> str:
++    if t is None:
++        return "—"
++    return t.astimezone(ZoneInfo(tz)).strftime("%d %b %Y, %H:%M IST" if tz == "Asia/Kolkata" else "%d %b %Y, %H:%M %Z")
++
++
++def fmt_pct(v: float | None) -> str:
++    return "—" if v is None else f"{v:.0f}%"
++
++
++def fmt_bytes(b: float | None) -> str:
++    if b is None:
++        return "—"
++    for unit in ("B", "KB", "MB", "GB", "TB"):
++        if b < 1024 or unit == "TB":
++            return f"{b:.0f} {unit}" if unit in ("B", "KB") or b >= 100 else f"{b:.1f} {unit}"
++        b /= 1024
++    return "—"
++
++
++def fmt_duration(seconds: float | None) -> str:
++    if seconds is None:
++        return "—"
++    s = int(seconds)
++    d, h, m = s // 86400, (s % 86400) // 3600, (s % 3600) // 60
++    return f"{d} d {h} h" if d else f"{h} h {m} min" if h else f"{m} min"
++
++
++def pill(level: str) -> str:
++    fg, bg, label = LEVEL.get(level, LEVEL["OK"])
++    return (f'<span style="display:inline-block;padding:3px 10px;border-radius:6px;background:{bg};color:{fg};'
++            f'font-weight:700;font-size:12px;letter-spacing:.04em">{escape(label)}</span>')
++
++
++def pct_cell(v: float | None, warn: float, crit: float) -> str:
++    color = INK if v is None else "#b3261e" if v >= crit else "#9a6200" if v >= warn else "#14804a"
++    return f'<span style="color:{color};font-weight:700">{fmt_pct(v)}</span>'
++
++
++def frame(title: str, subtitle: str, body: str, footer: str) -> str:
++    return f"""<!doctype html><html><body style="margin:0;padding:0;background:{BG}">
++<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:{BG};padding:18px 8px">
++<tr><td align="center">
++<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:720px;background:#ffffff;border:1px solid {LINE};border-radius:10px;font-family:Segoe UI,Arial,sans-serif;color:{INK}">
++<tr><td style="background:{NAVY};color:#ffffff;padding:16px 22px;border-radius:10px 10px 0 0">
++<div style="font-size:12px;letter-spacing:.12em;text-transform:uppercase;opacity:.8">Modern Algos · Heartbeat &amp; Server Health</div>
++<div style="font-size:20px;font-weight:700;margin-top:4px">{escape(title)}</div>
++<div style="font-size:13px;opacity:.85;margin-top:2px">{escape(subtitle)}</div></td></tr>
++<tr><td style="padding:18px 22px">{body}</td></tr>
++<tr><td style="padding:12px 22px;border-top:1px solid {LINE};font-size:12px;color:{MUTED}">{footer}</td></tr>
++</table></td></tr></table></body></html>"""
++
++
++def kv_table(rows: list[tuple[str, str]]) -> str:
++    cells = "".join(f'<tr><td style="padding:6px 0;color:{MUTED};width:170px;vertical-align:top">{escape(k)}</td>'
++                    f'<td style="padding:6px 0;font-weight:600">{v}</td></tr>' for k, v in rows)
++    return f'<table role="presentation" cellpadding="0" cellspacing="0" style="width:100%;font-size:14px">{cells}</table>'
++
++
++def grid(headers: list[str], rows: list[list[str]], align_right: set[int] | None = None) -> str:
++    align_right = align_right or set()
++    th = "".join(f'<th style="text-align:{"right" if i in align_right else "left"};padding:8px 10px;font-size:12px;'
++                 f'color:{MUTED};background:{BG};border-bottom:1px solid {LINE}">{escape(h)}</th>' for i, h in enumerate(headers))
++    tr = "".join("<tr>" + "".join(
++        f'<td style="padding:8px 10px;border-bottom:1px solid {LINE};font-size:13px;'
++        f'text-align:{"right" if i in align_right else "left"};vertical-align:top">{c}</td>' for i, c in enumerate(r)) + "</tr>"
++        for r in rows)
++    return (f'<table role="presentation" cellpadding="0" cellspacing="0" style="width:100%;border-collapse:collapse;'
++            f'border:1px solid {LINE}">{th and "<tr>" + th + "</tr>"}{tr}</table>')
++
++
++FOOTER = ("Sent automatically by the Modern Algos Heartbeat &amp; Server Health platform. "
++          "Open the platform → Server Health for live values and charts.")
++
++
++# ------------------------------------------------------------------ alerts
++def alert_email(*, level: str, server: str, host_name: str | None, broker: str | None, metric: str,
++                item: str | None, value: float | None, threshold: float, above_since: datetime | None,
++                peak: float | None, now: datetime, tz: str, reminder: bool, extra: list[tuple[str, str]]) -> tuple[str, str, str]:
++    what = METRIC.get(metric, metric) + (f" {item}" if item else "")
++    is_status = metric == "status"
++    head = f"{server}: {'not reporting' if is_status else f'{what} at {fmt_pct(value)}'}"
++    subject = f"[{level}]{' Reminder:' if reminder else ''} {head}" + (f" ({broker})" if broker else "")
++    rows = [("Status", pill(level)), ("Server", escape(server) + (f' <span style="color:{MUTED};font-weight:400">({escape(host_name)})</span>' if host_name and host_name != server else "")),
++            ("Broker", escape(broker or "Not linked to a broker"))]
++    if is_status:
++        rows += [("Problem", "Prometheus cannot reach this server's exporter"),
++                 ("Not reporting since", fmt_time(above_since, tz))]
++    else:
++        rows += [("Resource", escape(what)), ("Current usage", f'<span style="font-size:18px">{fmt_pct(value)}</span>'),
++                 ("Threshold", f"{threshold:.0f}%"), ("Above threshold since", fmt_time(above_since, tz)),
++                 ("Highest so far", fmt_pct(peak))]
++    rows += extra
++    rows.append(("Time of this message", fmt_time(now, tz)))
++    advice = ("Check that the server is running and that windows_exporter is started." if is_status else
++              "Please check the server and free up or add capacity before it affects the applications.")
++    body = kv_table(rows) + f'<p style="margin:16px 0 0;font-size:14px">{escape(advice)}</p>'
++    if reminder:
++        body = f'<p style="margin:0 0 12px;font-size:14px;color:{MUTED}">Reminder: this is still above the threshold.</p>' + body
++    title = ("Reminder: " if reminder else "") + ("Server not reporting" if is_status else f"{what} above {threshold:.0f}%")
++    html = frame(title, f"{server} · {broker or 'not linked to a broker'}", body, FOOTER)
++    text = "\n".join([subject, ""] + [f"{k}: {_plain(v)}" for k, v in rows] + ["", advice])
++    return subject, html, text
++
++
++def resolved_email(*, server: str, host_name: str | None, broker: str | None, metric: str, item: str | None,
++                   value: float | None, threshold: float, fired_at: datetime | None, peak: float | None,
++                   now: datetime, tz: str) -> tuple[str, str, str]:
++    what = METRIC.get(metric, metric) + (f" {item}" if item else "")
++    is_status = metric == "status"
++    subject = f"[RESOLVED] {server}: {'reporting again' if is_status else f'{what} back to {fmt_pct(value)}'}" + (f" ({broker})" if broker else "")
++    duration = (now - fired_at).total_seconds() if fired_at else None
++    rows = [("Status", pill("RESOLVED")), ("Server", escape(server)), ("Broker", escape(broker or "Not linked to a broker")),
++            ("Resource", escape(what))]
++    if not is_status:
++        rows += [("Current usage", fmt_pct(value)), ("Threshold", f"{threshold:.0f}%"), ("Highest", fmt_pct(peak))]
++    rows += [("Alert raised", fmt_time(fired_at, tz)), ("Back to normal", fmt_time(now, tz)), ("Duration", fmt_duration(duration))]
++    html = frame("Back to normal", f"{server} · {what}", kv_table(rows), FOOTER)
++    text = "\n".join([subject, ""] + [f"{k}: {_plain(v)}" for k, v in rows])
++    return subject, html, text
++
++
++# ----------------------------------------------------------------- reports
++def report_email(*, label: str, audience_name: str, now: datetime, tz: str, servers: list[dict],
++                 brokers: list[dict], warn: float, crit: float, open_alerts: int) -> tuple[str, str, str]:
++    up = sum(1 for s in servers if s.get("up"))
++    apps_total = sum(b["total"] for b in brokers)
++    apps_down = sum(b["down"] for b in brokers)
++    date = now.astimezone(ZoneInfo(tz)).strftime("%d %b %Y")
++    subject = f"Server Health Report – {label}, {date} – {audience_name}"
++
++    def chip(value: str, caption: str, color: str) -> str:
++        return (f'<td style="padding:10px 12px;border:1px solid {LINE};border-radius:8px;text-align:center">'
++                f'<div style="font-size:22px;font-weight:700;color:{color}">{value}</div>'
++                f'<div style="font-size:12px;color:{MUTED}">{escape(caption)}</div></td>')
++    summary = ('<table role="presentation" cellpadding="0" cellspacing="6" style="width:100%"><tr>'
++               + chip(f"{up}/{len(servers)}", "Servers up", "#14804a" if up == len(servers) else "#b3261e")
++               + chip(f"{apps_total - apps_down}/{apps_total}", "Applications up", "#14804a" if not apps_down else "#b3261e")
++               + chip(str(open_alerts), "Open resource alerts", "#b3261e" if open_alerts else "#14804a")
++               + "</tr></table>")
++    parts = [summary]
++    if servers:
++        rows = []
++        for s in servers:
++            drives = ", ".join(f'{escape(d["name"])} {pct_cell(d.get("used_pct"), 80 if warn < 80 else warn, crit)}'
++                               for d in s.get("disks", [])) or "—"
++            rows.append([
++                f'<b>{escape(s["name"])}</b>' + (f'<br><span style="color:{MUTED};font-size:12px">{escape(s.get("broker_name") or "")}</span>' if s.get("broker_name") else ""),
++                pill("UP" if s.get("up") else "DOWN"),
++                pct_cell(s.get("cpu_pct"), warn, crit),
++                pct_cell((s.get("memory") or {}).get("used_pct"), warn, crit) + f'<br><span style="color:{MUTED};font-size:12px">{fmt_bytes((s.get("memory") or {}).get("available_bytes"))} free</span>',
++                drives,
++                pct_cell((s.get("swap") or {}).get("used_pct"), warn, crit),
++                f'{_rate((s.get("network") or {}).get("in_bytes_per_s"))} ↓<br>{_rate((s.get("network") or {}).get("out_bytes_per_s"))} ↑',
++                fmt_duration(s.get("uptime_seconds")),
++            ])
++        parts.append(f'<h3 style="font-size:15px;margin:20px 0 8px">Servers</h3>' +
++                     grid(["Server", "Status", "CPU", "Memory", "Disks", "Page file", "Network", "Uptime"], rows))
++    else:
++        parts.append(f'<p style="color:{MUTED};font-size:14px">No servers are linked yet.</p>')
++    if brokers:
++        rows = []
++        for b in brokers:
++            down = ", ".join(escape(a) for a in b["down_apps"][:12]) + (" …" if len(b["down_apps"]) > 12 else "")
++            rows.append([f'<b>{escape(b["name"])}</b>', str(b["total"]), f'<span style="color:#14804a;font-weight:700">{b["up"]}</span>',
++                         f'<span style="color:{"#b3261e" if b["down"] else INK};font-weight:700">{b["down"]}</span>', down or "—"])
++        parts.append(f'<h3 style="font-size:15px;margin:20px 0 8px">Application heartbeats</h3>' +
++                     grid(["Broker", "Apps", "Up", "Down", "Down applications"], rows, {1, 2, 3}))
++    html = frame(f"Server Health Report – {label}", f"{audience_name} · {fmt_time(now, tz)}", "".join(parts), FOOTER)
++    lines = [subject, "", f"Servers up: {up}/{len(servers)}   Applications up: {apps_total - apps_down}/{apps_total}   "
++             f"Open resource alerts: {open_alerts}", ""]
++    for s in servers:
++        lines.append(f"- {s['name']} [{'UP' if s.get('up') else 'DOWN'}] CPU {fmt_pct(s.get('cpu_pct'))}, "
++                     f"RAM {fmt_pct((s.get('memory') or {}).get('used_pct'))}, page file {fmt_pct((s.get('swap') or {}).get('used_pct'))}, "
++                     "disks " + (", ".join(f"{d['name']} {fmt_pct(d.get('used_pct'))}" for d in s.get('disks', [])) or "—"))
++    lines.append("")
++    for b in brokers:
++        lines.append(f"- {b['name']}: {b['up']}/{b['total']} up" + (f"; down: {', '.join(b['down_apps'])}" if b["down_apps"] else ""))
++    return subject, html, "\n".join(lines)
++
++
++def test_email(sender: str, now: datetime, tz: str) -> tuple[str, str, str]:
++    subject = "Test email – Heartbeat & Server Health"
++    body = kv_table([("Result", pill("OK")), ("Sent from", escape(sender)), ("Time", fmt_time(now, tz))]) + \
++        f'<p style="font-size:14px;margin:14px 0 0">Mail from the platform works. Reports and alerts will arrive like this.</p>'
++    return subject, frame("Test email", "Mail settings check", body, FOOTER), f"{subject}\nMail from the platform works ({fmt_time(now, tz)})."
++
++
++def _rate(b: float | None) -> str:
++    if b is None:
++        return "—"
++    bits = b * 8
++    return f"{bits / 1e9:.2f} Gb/s" if bits >= 1e9 else f"{bits / 1e6:.1f} Mb/s" if bits >= 1e6 else f"{bits / 1e3:.0f} kb/s"
++
++
++def _plain(v: str) -> str:
++    import re
++    return re.sub(r"<[^>]+>", "", v).replace("&amp;", "&")
+diff -ruN a/backend/app/services/notify.py b/backend/app/services/notify.py
+--- a/backend/app/services/notify.py	1970-01-01 00:00:00.000000000 +0000
++++ b/backend/app/services/notify.py	2026-11-26 11:59:37.352061398 +0000
+@@ -0,0 +1,109 @@
++"""Outgoing mail for Server Health reports and resource alerts, and the history of everything sent.
++
++* SMTP settings come from the server's .env (SMTP_HOST, SMTP_PORT, SMTP_SECURITY, SMTP_USERNAME,
++  SMTP_PASSWORD, SMTP_FROM); the password never reaches the database, the browser or the logs.
++* Recipients are kept in Settings: administrators (notify.admin_emails) and each broker's contacts
++  (notify.broker_emails). An alert for a broker's server goes to that broker's contacts and to the
++  administrators; a server not linked to a broker only to the administrators.
++* Every report/alert is stored in `notifications` with its status (SENT, FAILED, NO_RECIPIENTS,
++  MAIL_NOT_CONFIGURED), so nothing depends on mail alone.
++"""
++from __future__ import annotations
++
++import logging
++import smtplib
++import ssl
++from email.message import EmailMessage
++from email.utils import formatdate, make_msgid
++
++from sqlalchemy.orm import Session
++
++from app.core.config import Settings, get_settings
++from app.database.base import utcnow
++from app.integrations.elasticsearch.client import scrub
++from app.models import Notification
++from app.services.settings_service import get_setting, split_emails
++
++logger = logging.getLogger("notify")
++
++
++def mail_configured(s: Settings | None = None) -> bool:
++    s = s or get_settings()
++    return bool(s.smtp_host and s.smtp_from)
++
++
++def mail_status() -> dict:
++    """What the browser may know about mail: whether it is set up, and the sender (no host, no password)."""
++    s = get_settings()
++    return {"configured": mail_configured(s), "sender": s.smtp_from or None, "security": s.smtp_security}
++
++
++def send_mail(recipients: list[str], subject: str, html: str, text: str, s: Settings | None = None) -> str | None:
++    """Send one message to all recipients. Returns None on success, otherwise a short error (no secrets)."""
++    s = s or get_settings()
++    msg = EmailMessage()
++    msg["Subject"] = subject
++    msg["From"] = s.smtp_from
++    msg["To"] = ", ".join(recipients)
++    msg["Date"] = formatdate(localtime=True)
++    msg["Message-ID"] = make_msgid(domain=(s.smtp_from.split("@")[-1] or "modernalgos"))
++    msg.set_content(text)
++    msg.add_alternative(html, subtype="html")
++    try:
++        if s.smtp_security == "ssl":
++            server = smtplib.SMTP_SSL(s.smtp_host, s.smtp_port, timeout=s.smtp_timeout_seconds,
++                                      context=ssl.create_default_context())
++        else:
++            server = smtplib.SMTP(s.smtp_host, s.smtp_port, timeout=s.smtp_timeout_seconds)
++        with server:
++            server.ehlo()
++            if s.smtp_security == "starttls":
++                server.starttls(context=ssl.create_default_context())
++                server.ehlo()
++            if s.smtp_username:
++                server.login(s.smtp_username, s.smtp_password)
++            server.send_message(msg)
++        return None
++    except smtplib.SMTPAuthenticationError:
++        return "The mail server refused the username or password (SMTP_USERNAME / SMTP_PASSWORD in .env)"
++    except (smtplib.SMTPException, OSError, ssl.SSLError) as exc:
++        text_err = scrub(f"{type(exc).__name__}: {exc}")
++        if s.smtp_password:
++            text_err = text_err.replace(s.smtp_password, "***")
++        return f"Could not send mail: {text_err[:300]}"
++
++
++def admin_recipients(db: Session) -> list[str]:
++    return list(dict.fromkeys(get_setting(db, "notify.admin_emails") or []))
++
++
++def broker_recipients(db: Session, broker_code: str | None) -> list[str]:
++    if not broker_code:
++        return []
++    table = {k.upper(): v for k, v in (get_setting(db, "notify.broker_emails") or {}).items()}
++    return split_emails(table.get(broker_code.upper(), ""))
++
++
++def deliver(db: Session, *, kind: str, subject: str, html: str, text: str, recipients: list[str],
++            broker_code: str | None = None, audience: str = "ADMIN", severity: str | None = None,
++            details: dict | None = None) -> Notification:
++    """Record the notification and try to send it now. Never raises for mail problems."""
++    recipients = list(dict.fromkeys(r for r in recipients if r))
++    n = Notification(kind=kind, severity=severity, broker_code=broker_code, audience=audience, subject=subject[:255],
++                     body_html=html, body_text=text, recipients=recipients, details=details or {},
++                     created_at=utcnow(), status="PENDING")
++    db.add(n)
++    if not recipients:
++        n.status = "NO_RECIPIENTS"
++        n.error = "No email address is set for " + ("this broker" if audience == "BROKER" else "administrators")
++    elif not mail_configured():
++        n.status = "MAIL_NOT_CONFIGURED"
++        n.error = "Mail is not set up yet (SMTP_HOST and SMTP_FROM in .env)"
++    else:
++        err = send_mail(recipients, subject, html, text)
++        n.status, n.error = ("SENT", None) if err is None else ("FAILED", err)
++        n.sent_at = utcnow() if err is None else None
++        if err:
++            logger.warning("Mail '%s' to %d recipient(s) failed: %s", subject, len(recipients), err)
++    db.flush()
++    return n
+diff -ruN a/backend/app/services/settings_service.py b/backend/app/services/settings_service.py
+--- a/backend/app/services/settings_service.py	2026-11-26 11:31:35.547781223 +0000
++++ b/backend/app/services/settings_service.py	2026-11-26 11:59:37.351906494 +0000
+@@ -44,6 +44,28 @@
+         "metrics.server_brokers": ({}, "Server Health: which Prometheus server is shown under which broker "
+                                        "({server id: broker code}); set by an administrator, never guessed"),
+         "metrics.server_names": ({}, "Server Health: display names given to servers ({server id: name})"),
++        "notify.admin_emails": ([], "Administrators who receive every report and alert"),
++        "notify.broker_emails": ({}, "Contacts of each broker who receive that broker's reports and alerts "
++                                     "({broker code: 'a@x.com, b@y.com'})"),
++        "reports.enabled": (True, "Send the scheduled Server Health reports"),
++        "reports.times": ("08:30,17:30", "Times of the daily Server Health reports (24 h, comma separated)"),
++        "alerts.enabled": (True, "Send resource usage alerts"),
++        "alerts.warning_pct": (75, "Warning when a resource stays above this % (CPU, memory, page file, cache, each drive)"),
++        "alerts.critical_pct": (90, "Critical when a resource stays above this %"),
++        "alerts.sustain_minutes": (5, "A resource must stay above the threshold this long before an alert is sent"),
++        "alerts.repeat_hours": (4, "While a resource stays high, send a reminder at most this often (hours)"),
++        "alerts.server_down": (True, "Also alert when a server stops reporting to Prometheus"),
++        "clients.enabled": (True, "Find client codes in the broker logs"),
++        "clients.keyword": ("clientcode", "Only log lines containing this word are read for client codes"),
++        "clients.pattern": (r"\b[A-Z]{1,2}\d{5,8}\b", "How a client code looks (regular expression); "
++                                                        "default: 1-2 capital letters and 5-8 digits, e.g. A124468"),
++        "clients.scan_minutes": (5, "How often new log lines are read for client codes and versions (minutes)"),
++        "versions.enabled": (True, "Read application versions from the logs"),
++        "versions.keyword": ("version", "Only log lines containing this word are read for versions"),
++        "versions.pattern": (r"(?i)\bv(?:ersion)?\s*[:=]?\s*v?(\d+(?:\.\d+){1,3})\b",
++                             "How a version appears in a log line (regular expression; the first group is the version)"),
++        "versions.reference_broker": ("MODERNALGOS", "The broker whose versions are the reference "
++                                                     "(ModernAlgos production) on the Application Versions page"),
+         "investigation.default_lookback_hours": (24, "Default time window for source investigation scans"),
+         "investigation.max_lookback_hours": (720, "Maximum time window an investigation scan may cover"),
+         "retention.heartbeat_event_days": (30, "Days to keep raw HEARTBEAT events (status changes are kept)"),
+@@ -105,6 +127,13 @@
+         if not isinstance(value, list) or not all(isinstance(v, str) and v.strip() for v in value):
+             raise ValueError("must be a list of non-empty strings")
+         value = [v.strip() for v in value]
++        if key == "notify.admin_emails":
++            value = [_email(v) for v in value]
++    elif key == "notify.broker_emails":
++        if not isinstance(value, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in value.items()):
++            raise ValueError("must map broker codes to email addresses")
++        value = {k.strip().upper(): ", ".join(_email(e) for e in split_emails(v)) for k, v in value.items()
++                 if k.strip() and split_emails(v)}
+     elif isinstance(default, dict):
+         if not isinstance(value, dict) or len(value) > 200 or not all(
+                 isinstance(k, str) and k.strip() and len(k) <= 255 and isinstance(v, str) and v.strip() and len(v) <= 64
+@@ -114,6 +143,20 @@
+     elif isinstance(default, str):
+         if not isinstance(value, str) or not value.strip():
+             raise ValueError("must be a non-empty string")
++    if key in ("alerts.warning_pct", "alerts.critical_pct") and value > 100:
++        raise ValueError("must be between 1 and 100")
++    if key == "reports.times":
++        value = ",".join(_hhmm(t) for t in value.split(",") if t.strip())
++        if not value:
++            raise ValueError("give at least one time, e.g. 08:30,17:30")
++    if key in ("clients.pattern", "versions.pattern"):
++        import re as _re
++        try:
++            rx = _re.compile(value)
++        except _re.error as exc:
++            raise ValueError(f"not a valid pattern: {exc}") from exc
++        if key == "versions.pattern" and rx.groups < 1:
++            raise ValueError("the pattern needs one group ( ) around the version number")
+     if key == "heartbeat.default_timezone":
+         from zoneinfo import ZoneInfo
+ 
+@@ -157,3 +200,24 @@
+ def clear_cache() -> None:
+     with _cache_lock:
+         _cache.clear()
++
++
++def split_emails(text: str) -> list[str]:
++    import re as _re
++    return [e for e in (x.strip() for x in _re.split(r"[,;\s]+", text or "")) if e]
++
++
++def _email(e: str) -> str:
++    import re as _re
++    e = e.strip()
++    if not _re.fullmatch(r"[^@\s,;]+@[^@\s,;]+\.[^@\s,;]+", e) or len(e) > 254:
++        raise ValueError(f"'{e}' is not a valid email address")
++    return e
++
++
++def _hhmm(t: str) -> str:
++    import re as _re
++    m = _re.fullmatch(r"\s*(\d{1,2}):(\d{2})\s*", t)
++    if not m or int(m.group(1)) > 23 or int(m.group(2)) > 59:
++        raise ValueError(f"'{t.strip()}' is not a time like 08:30")
++    return f"{int(m.group(1)):02d}:{m.group(2)}"
+diff -ruN a/backend/app/workers/runner.py b/backend/app/workers/runner.py
+--- a/backend/app/workers/runner.py	2026-11-26 11:31:35.548533315 +0000
++++ b/backend/app/workers/runner.py	2026-11-26 11:59:37.352709925 +0000
+@@ -46,6 +46,8 @@
+         self.db_down_since: datetime | None = None
+         self.failures: dict[str, int] = {}
+         self.last_discovery: float | None = None  # None = run on the first tick after start
++        self.last_alert_check: float | None = None
++        self.last_logscan: float | None = None
+         self._db_lock = threading.Lock()
+ 
+     # --------------------------------------------------------- status rows
+@@ -187,6 +189,55 @@
+             self._safe_beat(name, str(exc))
+             self._track(name, AlertType.DISCOVERY_WORKER_FAILURE, False, str(exc))
+ 
++    def notify_tick(self) -> None:
++        """Scheduled reports (checked every 30 s) and resource alerts (every 60 s)."""
++        name = "notifications"
++        try:
++            from app.integrations.prometheus.client import get_prom_gateway
++            from app.monitoring import notifications as nt
++
++            prom = get_prom_gateway()
++            now = self.clock()
++            details: dict = {}
++            with self.sf() as db:
++                for slot in nt.due_report_slots(db, now):
++                    sent = nt.send_reports(db, prom, now, slot=slot)
++                    db.commit()
++                    details["last_report_slot"] = slot
++                    logger.info("Server Health report %s: %s", slot, [n.status for n in sent])
++            if self.last_alert_check is None or time.monotonic() - self.last_alert_check >= 60:
++                self.last_alert_check = time.monotonic()
++                with self.sf() as db:
++                    details["alerts"] = nt.evaluate_alerts(db, prom, now)
++                    db.commit()
++                details["last_alert_check_at"] = now.isoformat()
++            self.beat(name, True, details=details or None)
++        except OperationalError as exc:
++            self._db_failed(exc)
++        except Exception as exc:  # noqa: BLE001 - e.g. Prometheus down: try again next tick
++            logger.warning("Reports/alerts cycle failed: %s", str(exc)[:300])
++            self._safe_beat(name, str(exc)[:500])
++
++    def logscan_tick(self) -> None:
++        """Client codes and application versions from the logs (every clients.scan_minutes)."""
++        name = "logscan"
++        try:
++            with self.sf() as db:
++                minutes = int(get_setting(db, "clients.scan_minutes") or 5)
++            if self.last_logscan is not None and time.monotonic() - self.last_logscan < minutes * 60:
++                return
++            self.last_logscan = time.monotonic()
++            from app.monitoring.log_scan import scan_all
++            with self.sf() as db:
++                stats = scan_all(db, self.es, self.clock())
++                db.commit()
++            self.beat(name, True, details={**stats, "last_run_at": self.clock().isoformat()})
++        except OperationalError as exc:
++            self._db_failed(exc)
++        except Exception as exc:  # noqa: BLE001
++            logger.warning("Log scan failed: %s", str(exc)[:300])
++            self._safe_beat(name, str(exc)[:500])
++
+     def _record_failed_run(self, error: str) -> None:
+         try:
+             with self.sf() as db:
+@@ -241,6 +292,8 @@
+             ("heartbeat", self.heartbeat_tick, s.worker_tick_seconds),
+             ("discovery", self.discovery_tick, 15),
+             ("maintenance", self.maintenance_tick, s.maintenance_interval_seconds),
++            ("notifications", self.notify_tick, 30),
++            ("logscan", self.logscan_tick, 30),
+         ]
+         threads = []
+         for name, fn, interval in specs:
+diff -ruN a/backend/migrations/versions/0002_reports_alerts_clients_versions.py b/backend/migrations/versions/0002_reports_alerts_clients_versions.py
+--- a/backend/migrations/versions/0002_reports_alerts_clients_versions.py	1970-01-01 00:00:00.000000000 +0000
++++ b/backend/migrations/versions/0002_reports_alerts_clients_versions.py	2026-11-26 11:59:37.353283118 +0000
+@@ -0,0 +1,121 @@
++"""reports & alerts history, resource alert state, client codes, application versions
++
++Revision ID: 0002
++Revises: 0001
++Create Date: 2026-11-26 11:08:00.624734
++"""
++from alembic import op
++import sqlalchemy as sa
++
++
++revision = '0002'
++down_revision = '0001'
++branch_labels = None
++depends_on = None
++
++
++def upgrade() -> None:
++    # ### commands auto generated by Alembic - please adjust! ###
++    op.create_table('notifications',
++    sa.Column('id', sa.Integer(), nullable=False),
++    sa.Column('kind', sa.String(length=16), nullable=False),
++    sa.Column('severity', sa.String(length=16), nullable=True),
++    sa.Column('broker_code', sa.String(length=32), nullable=True),
++    sa.Column('audience', sa.String(length=16), nullable=False),
++    sa.Column('subject', sa.String(length=255), nullable=False),
++    sa.Column('body_html', sa.Text(), nullable=False),
++    sa.Column('body_text', sa.Text(), nullable=False),
++    sa.Column('recipients', sa.JSON(), nullable=False),
++    sa.Column('status', sa.String(length=24), nullable=False),
++    sa.Column('error', sa.Text(), nullable=True),
++    sa.Column('details', sa.JSON(), nullable=False),
++    sa.Column('created_at', sa.DateTime(), nullable=False),
++    sa.Column('sent_at', sa.DateTime(), nullable=True),
++    sa.PrimaryKeyConstraint('id', name=op.f('pk_notifications')),
++    sqlite_autoincrement=True
++    )
++    with op.batch_alter_table('notifications', schema=None) as batch_op:
++        batch_op.create_index(batch_op.f('ix_notifications_broker_code'), ['broker_code'], unique=False)
++        batch_op.create_index('ix_notifications_created_at', ['created_at'], unique=False)
++        batch_op.create_index(batch_op.f('ix_notifications_kind'), ['kind'], unique=False)
++
++    op.create_table('resource_alert_states',
++    sa.Column('key', sa.String(length=160), nullable=False),
++    sa.Column('server_id', sa.String(length=32), nullable=False),
++    sa.Column('server_name', sa.String(length=128), nullable=False),
++    sa.Column('broker_code', sa.String(length=32), nullable=True),
++    sa.Column('metric', sa.String(length=16), nullable=False),
++    sa.Column('item', sa.String(length=128), nullable=True),
++    sa.Column('value', sa.Float(), nullable=True),
++    sa.Column('level', sa.String(length=16), nullable=False),
++    sa.Column('above_since', sa.DateTime(), nullable=True),
++    sa.Column('active_level', sa.String(length=16), nullable=True),
++    sa.Column('fired_at', sa.DateTime(), nullable=True),
++    sa.Column('last_notified_at', sa.DateTime(), nullable=True),
++    sa.Column('peak', sa.Float(), nullable=True),
++    sa.Column('updated_at', sa.DateTime(), nullable=False),
++    sa.PrimaryKeyConstraint('key', name=op.f('pk_resource_alert_states'))
++    )
++    with op.batch_alter_table('resource_alert_states', schema=None) as batch_op:
++        batch_op.create_index(batch_op.f('ix_resource_alert_states_server_id'), ['server_id'], unique=False)
++
++    op.create_table('app_versions',
++    sa.Column('id', sa.Integer(), nullable=False),
++    sa.Column('broker_id', sa.Integer(), nullable=False),
++    sa.Column('application_name', sa.String(length=255), nullable=False),
++    sa.Column('version', sa.String(length=64), nullable=False),
++    sa.Column('source', sa.String(length=16), nullable=False),
++    sa.Column('first_seen_at', sa.DateTime(), nullable=False),
++    sa.Column('last_seen_at', sa.DateTime(), nullable=False),
++    sa.Column('recorded_by', sa.String(length=64), nullable=True),
++    sa.Column('note', sa.String(length=255), nullable=True),
++    sa.Column('sample', sa.String(length=300), nullable=True),
++    sa.ForeignKeyConstraint(['broker_id'], ['brokers.id'], name=op.f('fk_app_versions_broker_id_brokers'), ondelete='CASCADE'),
++    sa.PrimaryKeyConstraint('id', name=op.f('pk_app_versions')),
++    sqlite_autoincrement=True
++    )
++    with op.batch_alter_table('app_versions', schema=None) as batch_op:
++        batch_op.create_index('ix_app_versions_broker_app', ['broker_id', 'application_name'], unique=False)
++
++    op.create_table('client_codes',
++    sa.Column('id', sa.Integer(), nullable=False),
++    sa.Column('broker_id', sa.Integer(), nullable=False),
++    sa.Column('code', sa.String(length=64), nullable=False),
++    sa.Column('applications', sa.JSON(), nullable=False),
++    sa.Column('first_seen_at', sa.DateTime(), nullable=False),
++    sa.Column('last_seen_at', sa.DateTime(), nullable=False),
++    sa.Column('lines', sa.Integer(), nullable=False),
++    sa.ForeignKeyConstraint(['broker_id'], ['brokers.id'], name=op.f('fk_client_codes_broker_id_brokers'), ondelete='CASCADE'),
++    sa.PrimaryKeyConstraint('id', name=op.f('pk_client_codes')),
++    sa.UniqueConstraint('broker_id', 'code', name='uq_client_codes_broker_code'),
++    sqlite_autoincrement=True
++    )
++    with op.batch_alter_table('client_codes', schema=None) as batch_op:
++        batch_op.create_index(batch_op.f('ix_client_codes_broker_id'), ['broker_id'], unique=False)
++        batch_op.create_index(batch_op.f('ix_client_codes_code'), ['code'], unique=False)
++
++    # ### end Alembic commands ###
++
++
++def downgrade() -> None:
++    # ### commands auto generated by Alembic - please adjust! ###
++    with op.batch_alter_table('client_codes', schema=None) as batch_op:
++        batch_op.drop_index(batch_op.f('ix_client_codes_code'))
++        batch_op.drop_index(batch_op.f('ix_client_codes_broker_id'))
++
++    op.drop_table('client_codes')
++    with op.batch_alter_table('app_versions', schema=None) as batch_op:
++        batch_op.drop_index('ix_app_versions_broker_app')
++
++    op.drop_table('app_versions')
++    with op.batch_alter_table('resource_alert_states', schema=None) as batch_op:
++        batch_op.drop_index(batch_op.f('ix_resource_alert_states_server_id'))
++
++    op.drop_table('resource_alert_states')
++    with op.batch_alter_table('notifications', schema=None) as batch_op:
++        batch_op.drop_index(batch_op.f('ix_notifications_kind'))
++        batch_op.drop_index('ix_notifications_created_at')
++        batch_op.drop_index(batch_op.f('ix_notifications_broker_code'))
++
++    op.drop_table('notifications')
++    # ### end Alembic commands ###
+diff -ruN a/frontend/src/components/premium/BrokerTabs.tsx b/frontend/src/components/premium/BrokerTabs.tsx
+--- a/frontend/src/components/premium/BrokerTabs.tsx	2026-11-26 11:31:35.550409910 +0000
++++ b/frontend/src/components/premium/BrokerTabs.tsx	2026-11-26 11:59:37.355149777 +0000
+@@ -1,19 +1,20 @@
+ import { NavLink } from "react-router-dom";
+-import { Activity, Gauge } from "lucide-react";
++import { Activity, Gauge, Users } from "lucide-react";
+ import { useAuth } from "@/contexts/AuthContext";
+ import type { LiveBroker } from "@/live/types";
+ 
+ /** Heartbeat | Server Health switch shown on a broker's pages. */
+ export function BrokerTabs({ broker }: { broker: LiveBroker }) {
+   const { can } = useAuth();
+-  if (!(broker.servers ?? 0) && !can("settings.manage")) return null;
++  const health = (broker.servers ?? 0) > 0 || can("settings.manage");
+   const base = `/broker/${encodeURIComponent(broker.code)}`;
+   const cls = ({ isActive }: { isActive: boolean }) =>
+     `flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[13px] font-semibold transition ${isActive ? "bg-pm-surface text-pm-text shadow-sm" : "text-pm-muted hover:text-pm-text"}`;
+   return (
+     <nav className="flex rounded-xl bg-pm-surface2 p-1" aria-label="Broker views">
+       <NavLink to={base} end className={cls} data-testid="tab-heartbeat"><Activity className="h-4 w-4" />Heartbeat</NavLink>
+-      <NavLink to={`${base}/servers`} className={cls} data-testid="tab-servers"><Gauge className="h-4 w-4" />Server Health</NavLink>
++      {health && <NavLink to={`${base}/servers`} className={cls} data-testid="tab-servers"><Gauge className="h-4 w-4" />Server Health</NavLink>}
++      <NavLink to={`${base}/clients`} className={cls} data-testid="tab-clients"><Users className="h-4 w-4" />Clients</NavLink>
+     </nav>
+   );
+ }
+diff -ruN a/frontend/src/layouts/PremiumLayout.tsx b/frontend/src/layouts/PremiumLayout.tsx
+--- a/frontend/src/layouts/PremiumLayout.tsx	2026-11-26 11:31:35.550459642 +0000
++++ b/frontend/src/layouts/PremiumLayout.tsx	2026-11-26 11:59:37.355244851 +0000
+@@ -1,6 +1,6 @@
+ import { useMemo, useState, type ReactNode } from "react";
+ import { NavLink, Outlet, useLocation, useOutletContext } from "react-router-dom";
+-import { Activity, Building2, Cpu, Gauge, ServerCog, Users, Database, LayoutGrid, LogOut, Menu, Moon, RefreshCw, Settings, Sun, WifiOff, X } from "lucide-react";
++import { Activity, BellRing, Building2, Cpu, Gauge, Layers, ServerCog, Users, UserSquare, Database, LayoutGrid, LogOut, Menu, Moon, RefreshCw, Settings, Sun, WifiOff, X } from "lucide-react";
+ import { Logo } from "@/components/premium/Logo";
+ import { useAuth } from "@/contexts/AuthContext";
+ import { useTheme } from "@/contexts/ThemeContext";
+@@ -92,19 +92,23 @@
+                 {!!b.down && <span className="rounded-md bg-pm-badbg px-1.5 text-[11px] font-bold text-pm-bad">{b.down}</span>}
+                 <span className={`h-2 w-2 shrink-0 rounded-full ${b.down ? "bg-pm-bad" : b.up ? "bg-pm-ok" : "bg-pm-unk"}`} title={b.down ? `${b.down} down` : b.up ? "all running" : "awaiting heartbeats"} />
+               </NavLink>
+-              {open && health && (
++              {open && (
+                 <div className="mb-1 ml-[22px] mt-0.5 space-y-0.5 border-l border-pm-border pl-2.5">
+                   <NavLink to={base} end className={subCls} onClick={() => setMenuOpen(false)} data-testid={`nav-${b.code}-heartbeat`}><Activity className="h-4 w-4" />Heartbeat</NavLink>
+-                  <NavLink to={`${base}/servers`} className={subCls} onClick={() => setMenuOpen(false)} data-testid={`nav-${b.code}-servers`}>
++                  {health && <NavLink to={`${base}/servers`} className={subCls} onClick={() => setMenuOpen(false)} data-testid={`nav-${b.code}-servers`}>
+                     <Gauge className="h-4 w-4" /><span className="flex-1">Server Health</span>
+                     {!!b.servers && <span className="rounded-md bg-pm-surface2 px-1.5 text-[11px] font-bold text-pm-muted">{b.servers}</span>}
+-                  </NavLink>
++                  </NavLink>}
++                  <NavLink to={`${base}/clients`} className={subCls} onClick={() => setMenuOpen(false)} data-testid={`nav-${b.code}-clients`}><UserSquare className="h-4 w-4" />Clients</NavLink>
+                 </div>
+               )}
+             </div>
+           );
+         })}
+         {!brokers.length && <div className="px-3 py-2 text-[12.5px] text-pm-muted">{live.ready ? "Brokers appear here automatically when their logs are discovered." : "Loading…"}</div>}
++        <div className="mb-1.5 mt-5 px-3 text-[10.5px] font-bold uppercase tracking-[.16em] text-pm-muted">Insights</div>
++        <NavLink to="/versions" className={navCls} onClick={() => setMenuOpen(false)} data-testid="nav-versions"><Layers className="h-[18px] w-[18px]" />Application Versions</NavLink>
++        <NavLink to="/reports" className={navCls} onClick={() => setMenuOpen(false)} data-testid="nav-reports"><BellRing className="h-[18px] w-[18px]" />Reports &amp; Alerts</NavLink>
+         <div className="mb-1.5 mt-5 px-3 text-[10.5px] font-bold uppercase tracking-[.16em] text-pm-muted">Status & Access</div>
+         <div className="flex items-center gap-2.5 rounded-xl px-3 py-2 text-[13.5px] text-pm-muted">
+           <Database className="h-[18px] w-[18px]" /><span className="flex-1">Elasticsearch</span>
+diff -ruN a/frontend/src/pages/premium/ClientsPage.tsx b/frontend/src/pages/premium/ClientsPage.tsx
+--- a/frontend/src/pages/premium/ClientsPage.tsx	1970-01-01 00:00:00.000000000 +0000
++++ b/frontend/src/pages/premium/ClientsPage.tsx	2026-11-26 11:59:37.355328743 +0000
+@@ -0,0 +1,131 @@
++import { useMemo, useState } from "react";
++import { Link, useParams, useSearchParams } from "react-router-dom";
++import { ArrowLeft, Loader2, Search, Users } from "lucide-react";
++import { BrokerTabs } from "@/components/premium/BrokerTabs";
++import { StatTile } from "@/components/premium/StatTile";
++import { useFetch } from "@/hooks/useApi";
++import { useLive } from "@/layouts/PremiumLayout";
++import { fmtStamp } from "@/live/time";
++import { pmInput } from "@/pages/premium/UsersAccessPage";
++
++interface Client { code: string; applications: string[]; first_seen_at: string; last_seen_at: string; lines: number }
++interface Logs { code: string; days: number; known: boolean; applications: { name: string; lines: number }[];
++  lines: { time: string | null; application: string | null; message: string | null }[] }
++
++/** A broker's clients (codes found in its logs) and every log line of one client. */
++export default function ClientsPage() {
++  const { code = "" } = useParams();
++  const { brokers, ready } = useLive();
++  const [params, setParams] = useSearchParams();
++  const selected = params.get("c");
++  const b = brokers.find((x) => x.code === decodeURIComponent(code));
++  if (!b) return !ready ? <div className="py-20 text-center text-pm-muted">Loading…</div> : <div className="pm-card mx-auto max-w-lg p-10 text-center text-pm-muted">Broker not found.</div>;
++  return (
++    <div className="mx-auto max-w-[1400px]">
++      <div className="mb-6">
++        <div className="mb-1 text-[12.5px] text-pm-muted"><Link to="/" className="hover:text-pm-accent">Overview</Link> / <Link to={`/broker/${encodeURIComponent(b.code)}`} className="hover:text-pm-accent">{b.name}</Link> / Clients</div>
++        <div className="flex flex-wrap items-end justify-between gap-3">
++          <h1 className="text-[24px] font-extrabold tracking-tight text-pm-text sm:text-[26px]">{b.name} <span className="font-medium text-pm-accent">/ Clients</span></h1>
++          <BrokerTabs broker={b} />
++        </div>
++      </div>
++      {selected ? <ClientLogs brokerId={b.id} code={selected} onBack={() => setParams({})} />
++        : <ClientList brokerId={b.id} onOpen={(c) => setParams({ c })} />}
++    </div>
++  );
++}
++
++function ClientList({ brokerId, onOpen }: { brokerId: number; onOpen: (c: string) => void }) {
++  const { tz } = useLive();
++  const [q, setQ] = useState("");
++  const { data, error } = useFetch<{ total: number; items: Client[] }>(`/brokers/${brokerId}/clients`, {}, 60_000);
++  const items = data?.items ?? [];
++  const shown = useMemo(() => items.filter((c) => !q.trim() || c.code.toLowerCase().includes(q.trim().toLowerCase())
++    || c.applications.some((a) => a.toLowerCase().includes(q.trim().toLowerCase()))), [items, q]);
++  const today = items.filter((c) => Date.now() - Date.parse(c.last_seen_at) < 86_400_000).length;
++  const typed = q.trim().toUpperCase();
++  return (
++    <>
++      <div className="mb-6 grid grid-cols-2 gap-3 sm:gap-4 xl:grid-cols-3">
++        <StatTile icon={<Users />} value={data ? items.length : "—"} label="Clients found in the logs" />
++        <StatTile icon={<Users />} value={data ? today : "—"} label="Active in the last 24 hours" tone="ok" />
++        <StatTile icon={<Search />} value={data ? items.reduce((n, c) => n + c.lines, 0).toLocaleString("en-IN") : "—"} label="Log lines with a client code" />
++      </div>
++      <section className="pm-card p-4 sm:p-6">
++        <div className="mb-4 flex flex-wrap items-center gap-3">
++          <div className="relative min-w-[240px] flex-1">
++            <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-pm-muted" />
++            <input className={`${pmInput} pl-9`} placeholder="Search a client code (e.g. A124468) or application" value={q} onChange={(e) => setQ(e.target.value)}
++              onKeyDown={(e) => { if (e.key === "Enter" && typed) onOpen(typed); }} aria-label="Search clients" data-testid="client-search" />
++          </div>
++          {typed && <button className="rounded-xl bg-pm-accent px-4 py-2 text-[13px] font-semibold text-white" onClick={() => onOpen(typed)}>Open logs of {typed}</button>}
++        </div>
++        {error ? <p className="text-pm-bad">{error}</p> : !data ? <p className="text-pm-muted">Loading…</p> : !shown.length ? (
++          <p className="py-8 text-center text-[13.5px] text-pm-muted">{items.length ? "No client matches." : "No client codes found yet. They appear a few minutes after log lines containing “clientcode” arrive."}</p>
++        ) : (
++          <div className="overflow-x-auto rounded-xl border border-pm-border"><table className="w-full min-w-[720px] text-[13px]" data-testid="client-table">
++            <thead><tr className="bg-pm-surface2 text-left text-[12px] text-pm-muted">{["Client code", "Applications", "Log lines", "First seen", "Last seen"].map((h) => <th key={h} className="px-3 py-2.5 font-bold">{h}</th>)}</tr></thead>
++            <tbody>{shown.map((c) => (
++              <tr key={c.code} className="cursor-pointer border-t border-pm-border hover:bg-pm-surface2" onClick={() => onOpen(c.code)} data-testid={`client-${c.code}`}>
++                <td className="px-3 py-2.5 font-mono text-[13.5px] font-bold text-pm-accent">{c.code}</td>
++                <td className="px-3 py-2.5 text-pm-text">{c.applications.join(", ") || "—"}</td>
++                <td className="px-3 py-2.5 tabular-nums text-pm-text">{c.lines.toLocaleString("en-IN")}</td>
++                <td className="whitespace-nowrap px-3 py-2.5 tabular-nums text-pm-muted">{fmtStamp(c.first_seen_at, tz)}</td>
++                <td className="whitespace-nowrap px-3 py-2.5 tabular-nums text-pm-text">{fmtStamp(c.last_seen_at, tz)}</td>
++              </tr>))}</tbody>
++          </table></div>
++        )}
++      </section>
++    </>
++  );
++}
++
++function ClientLogs({ brokerId, code, onBack }: { brokerId: number; code: string; onBack: () => void }) {
++  const { tz } = useLive();
++  const [days, setDays] = useState(7);
++  const [app, setApp] = useState<string | null>(null);
++  const { data, error, loading } = useFetch<Logs>(`/brokers/${brokerId}/clients/${encodeURIComponent(code)}/logs`, { days, app: app || undefined });
++  return (
++    <section className="pm-card p-4 sm:p-6" data-testid="client-logs">
++      <button onClick={onBack} className="mb-3 inline-flex items-center gap-1.5 text-[13px] font-medium text-pm-muted hover:text-pm-accent"><ArrowLeft className="h-4 w-4" />All clients</button>
++      <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
++        <h2 className="text-[20px] font-bold text-pm-text">Client <span className="font-mono text-pm-accent">{code}</span></h2>
++        <div className="flex rounded-xl bg-pm-surface2 p-1" role="group" aria-label="Period">
++          {[1, 7, 30, 90].map((d) => (
++            <button key={d} onClick={() => setDays(d)} aria-pressed={days === d}
++              className={`rounded-lg px-3 py-1.5 text-[12.5px] font-semibold ${days === d ? "bg-pm-accent text-white" : "text-pm-muted hover:text-pm-text"}`}>{d === 1 ? "24 hours" : `${d} days`}</button>
++          ))}
++        </div>
++      </div>
++      {data && (
++        <div className="mb-4 flex flex-wrap gap-2" data-testid="app-filter">
++          <button onClick={() => setApp(null)} className={`rounded-lg px-3 py-1.5 text-[12.5px] font-semibold ${!app ? "bg-pm-accent text-white" : "bg-pm-surface2 text-pm-muted hover:text-pm-text"}`}>All applications</button>
++          {data.applications.map((a) => (
++            <button key={a.name} onClick={() => setApp(a.name)} className={`rounded-lg px-3 py-1.5 text-[12.5px] font-semibold ${app === a.name ? "bg-pm-accent text-white" : "bg-pm-surface2 text-pm-text hover:text-pm-accent"}`}>
++              {a.name} <span className="opacity-70">{a.lines}</span></button>
++          ))}
++        </div>
++      )}
++      {error ? <p className="text-pm-bad">{error}</p> : !data ? <div className="flex items-center gap-2 py-10 text-pm-muted"><Loader2 className="h-5 w-5 animate-spin" />Reading Elasticsearch…</div> : !data.lines.length ? (
++        <p className="py-8 text-center text-[13.5px] text-pm-muted">No log lines mention {code} in this period.</p>
++      ) : (
++        <ul className={`divide-y divide-pm-border rounded-xl border border-pm-border ${loading ? "opacity-60" : ""}`}>
++          {data.lines.map((l, i) => (
++            <li key={i} className="flex flex-col gap-1 px-3 py-2.5 sm:flex-row sm:gap-4">
++              <span className="shrink-0 font-mono text-[12px] tabular-nums text-pm-muted sm:w-[170px]">{fmtStamp(l.time, tz)}</span>
++              <span className="w-fit shrink-0 rounded-md bg-pm-surface2 px-2 py-0.5 text-[11.5px] font-bold text-pm-text sm:w-[170px] sm:truncate">{l.application || "—"}</span>
++              <span className="min-w-0 break-words font-mono text-[12.5px] text-pm-text">{highlight(l.message || "", code)}</span>
++            </li>
++          ))}
++        </ul>
++      )}
++      <p className="mt-3 text-[12px] text-pm-muted">Read directly from Elasticsearch: every line of this broker that contains {code} (latest 300).</p>
++    </section>
++  );
++}
++
++function highlight(text: string, code: string) {
++  const i = text.indexOf(code);
++  if (i < 0) return text;
++  return <>{text.slice(0, i)}<mark className="rounded bg-pm-accentbg px-0.5 text-pm-accent">{code}</mark>{text.slice(i + code.length)}</>;
++}
+diff -ruN a/frontend/src/pages/premium/ReportsAlertsPage.tsx b/frontend/src/pages/premium/ReportsAlertsPage.tsx
+--- a/frontend/src/pages/premium/ReportsAlertsPage.tsx	1970-01-01 00:00:00.000000000 +0000
++++ b/frontend/src/pages/premium/ReportsAlertsPage.tsx	2026-11-26 11:59:37.355293390 +0000
+@@ -0,0 +1,213 @@
++import { useEffect, useState } from "react";
++import { AlertTriangle, BellRing, CheckCircle2, FileText, Mail, MailWarning, Save, Send, X } from "lucide-react";
++import { StatTile } from "@/components/premium/StatTile";
++import { api } from "@/api/client";
++import { useFetch } from "@/hooks/useApi";
++import { useAction } from "@/hooks/useAction";
++import { useAuth } from "@/contexts/AuthContext";
++import { useLive } from "@/layouts/PremiumLayout";
++import { fmtStamp } from "@/live/time";
++import { pmBtn, pmInput } from "@/pages/premium/UsersAccessPage";
++
++interface Item { id: number; kind: string; severity: string | null; broker_code: string | null; audience: string; subject: string;
++  recipients: string[]; status: string; error: string | null; created_at: string; sent_at: string | null }
++interface OpenAlert { server: string; broker_code: string | null; metric: string; item: string | null; value: number | null; level: string; since: string | null; peak: number | null }
++interface Config { mail: { configured: boolean; sender: string | null; security: string }; timezone: string;
++  settings: Record<string, unknown> }
++
++const KIND: Record<string, [string, string]> = {
++  REPORT: ["Report", "bg-pm-accentbg text-pm-accent"], ALERT: ["Alert", "bg-pm-badbg text-pm-bad"],
++  RESOLVED: ["Resolved", "bg-pm-okbg text-pm-ok"], TEST: ["Test", "bg-pm-surface2 text-pm-muted"],
++};
++const STATUS: Record<string, [string, string]> = {
++  SENT: ["Sent", "text-pm-ok"], FAILED: ["Failed", "text-pm-bad"], NO_RECIPIENTS: ["No recipients", "text-amber-500"],
++  MAIL_NOT_CONFIGURED: ["Mail not set up", "text-amber-500"], PENDING: ["Pending", "text-pm-muted"],
++};
++const METRIC: Record<string, string> = { cpu: "CPU", memory: "Memory", pagefile: "Page file", cache: "Cache", disk: "Disk", status: "Server status" };
++
++/** Reports & Alerts: what was sent, what is above the threshold now, and (admins) mail, recipients and timings. */
++export default function ReportsAlertsPage() {
++  const { can } = useAuth();
++  const admin = can("settings.manage");
++  const { tz } = useLive();
++  const [kind, setKind] = useState("");
++  const [view, setView] = useState<number | null>(null);
++  const hist = useFetch<{ total: number; items: Item[] }>("/notifications", { kind: kind || undefined, page_size: 100 }, 30_000);
++  const open = useFetch<{ items: OpenAlert[] }>("/resource-alerts", {}, 30_000);
++  const items = hist.data?.items ?? [];
++  return (
++    <div className="mx-auto max-w-[1400px]">
++      <div className="mb-6">
++        <h1 className="text-[24px] font-extrabold tracking-tight text-pm-text sm:text-[26px]">Reports <span className="font-medium text-pm-accent">&amp; Alerts</span></h1>
++        <p className="mt-1 text-[13.5px] text-pm-muted">Server Health reports at the scheduled times, and alerts when a resource stays above the threshold. Everything sent is kept here.</p>
++      </div>
++      <div className="mb-6 grid grid-cols-2 gap-3 sm:gap-4 xl:grid-cols-4">
++        <StatTile icon={<BellRing />} value={open.data?.items.length ?? "—"} label="Open resource alerts" tone={open.data?.items.length ? "bad" : "unk"} />
++        <StatTile icon={<FileText />} value={items.filter((i) => i.kind === "REPORT").length} label="Reports (latest 100)" />
++        <StatTile icon={<AlertTriangle />} value={items.filter((i) => i.kind === "ALERT").length} label="Alerts (latest 100)" tone={items.some((i) => i.kind === "ALERT") ? "bad" : "unk"} />
++        <StatTile icon={<CheckCircle2 />} value={items.filter((i) => i.kind === "RESOLVED").length} label="Back to normal" tone="ok" />
++      </div>
++
++      {admin && <AdminSetup />}
++
++      <section className="pm-card mb-6 p-4 sm:p-6" data-testid="open-alerts">
++        <h2 className="mb-3 text-[17px] font-bold text-pm-text">Above the threshold now</h2>
++        {!open.data ? <p className="text-[13px] text-pm-muted">Loading…</p> : !open.data.items.length ? (
++          <p className="flex items-center gap-2 text-[13.5px] text-pm-ok"><CheckCircle2 className="h-4 w-4" />All monitored resources are below the threshold.</p>
++        ) : (
++          <div className="overflow-x-auto"><table className="w-full min-w-[640px] text-[13px]">
++            <thead><tr className="text-left text-[12px] text-pm-muted">{["Level", "Server", "Broker", "Resource", "Now", "Highest", "Since"].map((h) => <th key={h} className="px-3 py-2 font-semibold">{h}</th>)}</tr></thead>
++            <tbody>{open.data.items.map((a, i) => (
++              <tr key={i} className="border-t border-pm-border">
++                <td className="px-3 py-2"><Level l={a.level} /></td>
++                <td className="px-3 py-2 font-semibold text-pm-text">{a.server}</td>
++                <td className="px-3 py-2 text-pm-muted">{a.broker_code || "—"}</td>
++                <td className="px-3 py-2 text-pm-text">{METRIC[a.metric] || a.metric}{a.item ? ` ${a.item}` : ""}</td>
++                <td className="px-3 py-2 font-bold tabular-nums text-pm-text">{a.value == null ? (a.metric === "status" ? "not reporting" : "—") : `${Math.round(a.value)}%`}</td>
++                <td className="px-3 py-2 tabular-nums text-pm-muted">{a.peak == null ? "—" : `${Math.round(a.peak)}%`}</td>
++                <td className="px-3 py-2 text-pm-muted">{fmtStamp(a.since, tz)}</td>
++              </tr>))}</tbody>
++          </table></div>
++        )}
++      </section>
++
++      <section className="pm-card p-4 sm:p-6" data-testid="history">
++        <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
++          <h2 className="text-[17px] font-bold text-pm-text">History</h2>
++          <div className="flex rounded-xl bg-pm-surface2 p-1" role="group" aria-label="Type">
++            {[["", "All"], ["REPORT", "Reports"], ["ALERT", "Alerts"], ["RESOLVED", "Resolved"]].map(([k, l]) => (
++              <button key={k} onClick={() => setKind(k)} aria-pressed={kind === k}
++                className={`rounded-lg px-3 py-1.5 text-[12.5px] font-semibold ${kind === k ? "bg-pm-accent text-white" : "text-pm-muted hover:text-pm-text"}`}>{l}</button>
++            ))}
++          </div>
++        </div>
++        {!items.length ? <p className="py-8 text-center text-[13.5px] text-pm-muted">Nothing sent yet. The next report goes out at the scheduled time.</p> : (
++          <div className="overflow-x-auto"><table className="w-full min-w-[760px] text-[13px]">
++            <thead><tr className="text-left text-[12px] text-pm-muted">{["Time", "Type", "Subject", "To", "Status"].map((h) => <th key={h} className="px-3 py-2 font-semibold">{h}</th>)}</tr></thead>
++            <tbody>{items.map((n) => {
++              const [kl, kc] = KIND[n.kind] ?? [n.kind, ""]; const [sl, sc] = STATUS[n.status] ?? [n.status, ""];
++              return (
++                <tr key={n.id} className="cursor-pointer border-t border-pm-border hover:bg-pm-surface2" onClick={() => setView(n.id)} data-testid={`hist-${n.id}`}>
++                  <td className="whitespace-nowrap px-3 py-2 tabular-nums text-pm-muted">{fmtStamp(n.created_at, tz)}</td>
++                  <td className="px-3 py-2"><span className={`rounded-md px-2 py-0.5 text-[11.5px] font-bold ${kc}`}>{kl}</span></td>
++                  <td className="px-3 py-2 font-medium text-pm-text">{n.subject}</td>
++                  <td className="px-3 py-2 text-pm-muted">{n.recipients.length ? `${n.recipients.length} recipient${n.recipients.length > 1 ? "s" : ""}` : "—"}</td>
++                  <td className={`whitespace-nowrap px-3 py-2 font-semibold ${sc}`} title={n.error || undefined}>{sl}</td>
++                </tr>);
++            })}</tbody>
++          </table></div>
++        )}
++      </section>
++      {view !== null && <Preview id={view} onClose={() => setView(null)} />}
++    </div>
++  );
++}
++
++function Level({ l }: { l: string }) {
++  const c = l === "CRITICAL" ? "bg-pm-badbg text-pm-bad" : "bg-amber-500/15 text-amber-500";
++  return <span className={`rounded-md px-2 py-0.5 text-[11.5px] font-extrabold ${c}`}>{l}</span>;
++}
++
++/** The email exactly as sent, in a sandboxed frame. */
++function Preview({ id, onClose }: { id: number; onClose: () => void }) {
++  const { data } = useFetch<Item & { body_html: string }>(`/notifications/${id}`);
++  const { tz } = useLive();
++  useEffect(() => { const k = (e: KeyboardEvent) => e.key === "Escape" && onClose(); window.addEventListener("keydown", k); return () => window.removeEventListener("keydown", k); }, [onClose]);
++  return (
++    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-3" onClick={onClose} role="dialog" aria-modal="true" data-testid="preview">
++      <div className="flex max-h-[92vh] w-full max-w-[820px] flex-col overflow-hidden rounded-2xl bg-pm-surface shadow-2xl" onClick={(e) => e.stopPropagation()}>
++        <div className="flex items-start justify-between gap-3 border-b border-pm-border px-5 py-3">
++          <div className="min-w-0">
++            <div className="truncate text-[15px] font-bold text-pm-text">{data?.subject ?? "…"}</div>
++            {data && <div className="text-[12.5px] text-pm-muted">{fmtStamp(data.created_at, tz)} · to {data.recipients.join(", ") || "nobody"} · {STATUS[data.status]?.[0] ?? data.status}{data.error ? ` — ${data.error}` : ""}</div>}
++          </div>
++          <button onClick={onClose} aria-label="Close" className="rounded-lg p-1.5 text-pm-muted hover:bg-pm-surface2 hover:text-pm-text"><X className="h-5 w-5" /></button>
++        </div>
++        {data && <iframe title="Email" sandbox="" srcDoc={data.body_html} className="h-[70vh] w-full bg-white" />}
++      </div>
++    </div>
++  );
++}
++
++function AdminSetup() {
++  const { brokers } = useLive();
++  const { data, reload } = useFetch<Config>("/notify/config");
++  const [s, setS] = useState<Record<string, string>>({});
++  const [contacts, setContacts] = useState<Record<string, string>>({});
++  const [testTo, setTestTo] = useState("");
++  const { busy, run } = useAction();
++  useEffect(() => {
++    if (!data) return;
++    const st = data.settings;
++    setS({ admins: ((st["notify.admin_emails"] as string[]) || []).join(", "), times: String(st["reports.times"] ?? ""),
++      warn: String(st["alerts.warning_pct"]), crit: String(st["alerts.critical_pct"]), sustain: String(st["alerts.sustain_minutes"]),
++      repeat: String(st["alerts.repeat_hours"]), reports: String(st["reports.enabled"]), alerts: String(st["alerts.enabled"]), down: String(st["alerts.server_down"]) });
++    setContacts({ ...((st["notify.broker_emails"] as Record<string, string>) || {}) });
++  }, [data]);
++  if (!data) return null;
++  async function save() {
++    const ok = await run(async () => {
++      const put = (k: string, v: unknown) => api.put(`/settings/${k}`, { value: v });
++      await put("notify.admin_emails", s.admins.split(/[,;\s]+/).filter(Boolean));
++      await put("notify.broker_emails", Object.fromEntries(Object.entries(contacts).filter(([, v]) => v.trim())));
++      await put("reports.times", s.times);
++      await put("reports.enabled", s.reports === "true");
++      await put("alerts.enabled", s.alerts === "true");
++      await put("alerts.server_down", s.down === "true");
++      for (const [k, key] of [["warn", "alerts.warning_pct"], ["crit", "alerts.critical_pct"], ["sustain", "alerts.sustain_minutes"], ["repeat", "alerts.repeat_hours"]]) await put(key, Number(s[k]));
++      return true;
++    }, "Saved");
++    if (ok) void reload();
++  }
++  const toggle = (k: string, label: string) => (
++    <label className="flex items-center gap-2 text-[13.5px] text-pm-text"><input type="checkbox" className="h-4 w-4" checked={s[k] === "true"} onChange={(e) => setS({ ...s, [k]: String(e.target.checked) })} />{label}</label>
++  );
++  const num = (k: string, label: string, hint: string) => (
++    <label className="block"><span className="mb-1 block text-[12.5px] font-semibold text-pm-muted">{label}</span>
++      <input className={pmInput} inputMode="numeric" value={s[k] ?? ""} onChange={(e) => setS({ ...s, [k]: e.target.value.replace(/\D/g, "") })} />
++      <span className="mt-1 block text-[11.5px] text-pm-muted">{hint}</span></label>
++  );
++  return (
++    <section className="pm-card mb-6 p-4 sm:p-6" data-testid="setup">
++      <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
++        <h2 className="text-[17px] font-bold text-pm-text">Setup (administrators)</h2>
++        <button className={`${pmBtn} bg-pm-accent text-white`} disabled={busy} onClick={() => void save()} data-testid="save-setup"><Save className="h-4 w-4" />Save</button>
++      </div>
++      <div className={`mb-5 flex flex-wrap items-center gap-3 rounded-xl px-4 py-3 text-[13.5px] ${data.mail.configured ? "bg-pm-okbg text-pm-ok" : "bg-amber-500/10 text-amber-600"}`} data-testid="mail-status">
++        {data.mail.configured ? <Mail className="h-4 w-4" /> : <MailWarning className="h-4 w-4" />}
++        <span className="flex-1 font-semibold">{data.mail.configured ? `Mail is set up — sending as ${data.mail.sender}` : "Mail is not set up yet: add SMTP_HOST, SMTP_PORT, SMTP_FROM (and SMTP_USERNAME / SMTP_PASSWORD) to the server's .env and restart the platform. Until then reports and alerts are kept here only."}</span>
++        <input className={`${pmInput} h-9 w-56`} placeholder="Test to (optional)" value={testTo} onChange={(e) => setTestTo(e.target.value)} aria-label="Send test email to" />
++        <button className={`${pmBtn} h-9 border border-current`} disabled={busy} onClick={() => void run(() => api.post("/notify/test", { to: testTo || null }), "Test email processed — see History")}><Send className="h-4 w-4" />Send test email</button>
++      </div>
++      <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
++        <div>
++          <h3 className="mb-2 text-[14px] font-bold text-pm-text">Who receives them</h3>
++          <label className="mb-3 block"><span className="mb-1 block text-[12.5px] font-semibold text-pm-muted">Administrators (every report and alert)</span>
++            <input className={pmInput} placeholder="admin@modernalgos.com, it@modernalgos.com" value={s.admins ?? ""} onChange={(e) => setS({ ...s, admins: e.target.value })} aria-label="Administrator emails" /></label>
++          <div className="space-y-2">
++            {brokers.map((b) => (
++              <label key={b.id} className="flex flex-wrap items-center gap-2"><span className="w-32 shrink-0 text-[13px] font-semibold text-pm-text">{b.name}</span>
++                <input className={`${pmInput} min-w-[200px] flex-1`} placeholder="Broker contacts, comma separated" value={contacts[b.code.toUpperCase()] ?? ""} aria-label={`Contacts for ${b.name}`}
++                  onChange={(e) => setContacts({ ...contacts, [b.code.toUpperCase()]: e.target.value })} /></label>
++            ))}
++          </div>
++          <p className="mt-2 text-[11.5px] text-pm-muted">A broker receives the report and alerts for its own servers; administrators receive all.</p>
++        </div>
++        <div>
++          <h3 className="mb-2 text-[14px] font-bold text-pm-text">When</h3>
++          <div className="mb-3 flex flex-wrap gap-5">{toggle("reports", "Send reports")}{toggle("alerts", "Send alerts")}{toggle("down", "Alert when a server stops reporting")}</div>
++          <label className="mb-3 block"><span className="mb-1 block text-[12.5px] font-semibold text-pm-muted">Report times ({data.timezone === "Asia/Kolkata" ? "IST" : data.timezone})</span>
++            <input className={pmInput} value={s.times ?? ""} onChange={(e) => setS({ ...s, times: e.target.value })} aria-label="Report times" />
++            <span className="mt-1 block text-[11.5px] text-pm-muted">24-hour, comma separated — e.g. 08:30,17:30</span></label>
++          <div className="grid grid-cols-2 gap-3">
++            {num("warn", "Warning above (%)", "Default 75")}{num("crit", "Critical above (%)", "Default 90")}
++            {num("sustain", "For at least (minutes)", "Ignores short spikes")}{num("repeat", "Reminder every (hours)", "While it stays high")}
++          </div>
++          <div className="mt-3 flex flex-wrap gap-2">
++            <button className={`${pmBtn} bg-pm-surface2 text-pm-text`} disabled={busy} onClick={() => void run(() => api.post("/reports/send-now", { target: "ADMIN" }), "Report processed — see History")}><FileText className="h-4 w-4" />Send combined report now</button>
++          </div>
++        </div>
++      </div>
++    </section>
++  );
++}
+diff -ruN a/frontend/src/pages/premium/SimpleSettingsPage.tsx b/frontend/src/pages/premium/SimpleSettingsPage.tsx
+--- a/frontend/src/pages/premium/SimpleSettingsPage.tsx	2026-11-26 11:31:35.550801205 +0000
++++ b/frontend/src/pages/premium/SimpleSettingsPage.tsx	2026-11-26 11:59:37.355391571 +0000
+@@ -28,6 +28,7 @@
+       </div>
+       {admin && <Timings />}
+       {admin && <BrokerNames />}
++      {admin && <Detection />}
+       {admin && (
+         <Section id="servers" title="Servers (Server Health)">
+           <p className="-mt-2 text-[13.5px] text-pm-muted">Linking servers to brokers and naming them now has its own page.</p>
+@@ -154,3 +155,57 @@
+     </Section>
+   );
+ }
++
++interface Found { broker: string; name: string; found: string[]; count: number; sample: string | null }
++
++/** How client codes and versions are recognised in the logs, with a Test on real recent logs. */
++function Detection() {
++  const { data, reload } = useFetch<{ settings: { key: string; value: unknown }[] }>("/settings");
++  const { brokers } = useLive();
++  const keys = ["clients.keyword", "clients.pattern", "versions.keyword", "versions.pattern", "versions.reference_broker"];
++  const [v, setV] = useState<Record<string, string>>({});
++  const [res, setRes] = useState<{ kind: string; items: Found[] } | null>(null);
++  const { busy, run } = useAction();
++  useEffect(() => { if (data) setV(Object.fromEntries(keys.map((k) => [k, String(data.settings.find((s) => s.key === k)?.value ?? "")]))); }, [data]); // eslint-disable-line react-hooks/exhaustive-deps
++  async function test(kind: "clients" | "versions") {
++    const r = await run(() => api.post<{ items: Found[] }>("/log-patterns/test", { kind, pattern: v[`${kind}.pattern`], keyword: v[`${kind}.keyword`], hours: kind === "versions" ? 168 : 24 }));
++    if (r) setRes({ kind, items: r.data.items });
++  }
++  async function save() {
++    if (await run(async () => { for (const k of keys) await api.put(`/settings/${k}`, { value: v[k] }); return true; }, "Detection rules saved")) void reload();
++  }
++  const field = (k: string, label: string, mono = true) => (
++    <label className="block"><span className="mb-1 block text-[12.5px] font-semibold text-pm-muted">{label}</span>
++      <input className={`${pmInput} ${mono ? "font-mono text-[13px]" : ""}`} value={v[k] ?? ""} onChange={(e) => setV({ ...v, [k]: e.target.value })} aria-label={label} /></label>
++  );
++  return (
++    <Section id="detection" title="Client codes & versions in the logs">
++      <p className="-mt-2 mb-4 text-[13px] text-pm-muted">Only lines containing the word are read. The pattern says what a client code or version looks like. Press Test to see what it finds in each broker's logs (client codes: last 24 hours; versions: last 7 days, since versions are logged when an application starts) before saving.</p>
++      <div className="grid gap-4 md:grid-cols-2">
++        <div className="space-y-3 rounded-xl border border-pm-border p-4">
++          <div className="font-bold text-pm-text">Client codes</div>
++          {field("clients.keyword", "Lines containing")}{field("clients.pattern", "Client code looks like")}
++          <span className="block text-[11.5px] text-pm-muted">Default finds A124468 in “clientcode in111 A124468 KEDIA 402795 …”</span>
++          <button className={`${pmBtn} bg-pm-surface2 text-pm-text`} disabled={busy} onClick={() => void test("clients")} data-testid="test-clients">Test</button>
++        </div>
++        <div className="space-y-3 rounded-xl border border-pm-border p-4">
++          <div className="font-bold text-pm-text">Versions</div>
++          {field("versions.keyword", "Lines containing")}{field("versions.pattern", "Version looks like (group = version)")}
++          <label className="block"><span className="mb-1 block text-[12.5px] font-semibold text-pm-muted">Production reference</span>
++            <select className={pmInput} value={v["versions.reference_broker"] ?? ""} onChange={(e) => setV({ ...v, "versions.reference_broker": e.target.value })} aria-label="Production reference">
++              {brokers.map((b) => <option key={b.id} value={b.code}>{b.name}</option>)}</select></label>
++          <button className={`${pmBtn} bg-pm-surface2 text-pm-text`} disabled={busy} onClick={() => void test("versions")} data-testid="test-versions">Test</button>
++        </div>
++      </div>
++      {res && (
++        <div className="mt-4 rounded-xl border border-pm-border p-4" data-testid="test-result">
++          <div className="mb-2 font-bold text-pm-text">Found in the last {res.kind === "clients" ? "24 hours" : "7 days"} ({res.kind === "clients" ? "client codes" : "application versions"})</div>
++          <ul className="space-y-2 text-[13px]">{res.items.map((r) => (
++            <li key={r.broker}><span className="font-semibold text-pm-text">{r.name}</span>: {r.count ? <span className="font-mono text-pm-accent">{r.found.slice(0, 12).join(", ")}{r.count > 12 ? ` … (${r.count})` : ""}</span> : <span className="text-pm-muted">nothing</span>}
++              {r.sample && <div className="truncate font-mono text-[11.5px] text-pm-muted" title={r.sample}>e.g. {r.sample}</div>}</li>))}</ul>
++        </div>
++      )}
++      <div className="mt-4 flex justify-end"><button className={`${pmBtn} bg-pm-accent text-white`} disabled={busy} onClick={() => void save()}><Save className="h-4 w-4" />Save rules</button></div>
++    </Section>
++  );
++}
+diff -ruN a/frontend/src/pages/premium/VersionsPage.tsx b/frontend/src/pages/premium/VersionsPage.tsx
+--- a/frontend/src/pages/premium/VersionsPage.tsx	1970-01-01 00:00:00.000000000 +0000
++++ b/frontend/src/pages/premium/VersionsPage.tsx	2026-11-26 11:59:37.355351324 +0000
+@@ -0,0 +1,116 @@
++import { useState } from "react";
++import { History, Plus, Save, X } from "lucide-react";
++import { api } from "@/api/client";
++import { useFetch } from "@/hooks/useApi";
++import { useAction } from "@/hooks/useAction";
++import { useAuth } from "@/contexts/AuthContext";
++import { useLive } from "@/layouts/PremiumLayout";
++import { fmtStamp } from "@/live/time";
++import { pmBtn, pmInput } from "@/pages/premium/UsersAccessPage";
++
++interface Cell { version: string | null; since?: string; last_seen?: string; source?: string; vs_reference?: "same" | "behind" | "ahead"; runs?: boolean }
++interface Matrix { reference: string | null; columns: { code: string; name: string; reference: boolean }[]; rows: { application: string; cells: Record<string, Cell | null> }[] }
++interface Hist { broker_code: string; application: string; items: { version: string; source: string; from: string; last_seen: string; recorded_by: string | null; note: string | null; sample: string | null }[] }
++
++const VS = { same: ["Same", "bg-pm-okbg text-pm-ok"], behind: ["Behind", "bg-pm-badbg text-pm-bad"], ahead: ["Ahead", "bg-amber-500/15 text-amber-500"] } as const;
++
++/** ModernAlgos production versions and each client's versions side by side. */
++export default function VersionsPage() {
++  const { tz } = useLive();
++  const { can } = useAuth();
++  const { data, error, reload } = useFetch<Matrix>("/versions", {}, 60_000);
++  const [hist, setHist] = useState<{ broker: string; app: string } | null>(null);
++  const [adding, setAdding] = useState(false);
++  const behind = data ? data.rows.reduce((n, r) => n + Object.values(r.cells).filter((c) => c?.vs_reference === "behind").length, 0) : 0;
++  return (
++    <div className="mx-auto max-w-[1400px]">
++      <div className="mb-6 flex flex-wrap items-end justify-between gap-3">
++        <div>
++          <h1 className="text-[24px] font-extrabold tracking-tight text-pm-text sm:text-[26px]">Application <span className="font-medium text-pm-accent">Versions</span></h1>
++          <p className="mt-1 text-[13.5px] text-pm-muted">ModernAlgos production versions and each client's versions side by side. Read from the application logs; versions can also be recorded by hand.</p>
++        </div>
++        {can("settings.manage") && <button className={`${pmBtn} bg-pm-accent text-white`} onClick={() => setAdding(true)} data-testid="add-version"><Plus className="h-4 w-4" />Record a version</button>}
++      </div>
++      {data && behind > 0 && <div className="mb-4 rounded-xl bg-pm-badbg px-4 py-2.5 text-[13.5px] font-semibold text-pm-bad" data-testid="behind-note">{behind} client installation{behind > 1 ? "s are" : " is"} behind the ModernAlgos production version.</div>}
++      <section className="pm-card overflow-hidden" data-testid="versions">
++        {error ? <p className="p-6 text-pm-bad">{error}</p> : !data ? <p className="p-6 text-pm-muted">Loading…</p> : !data.rows.length ? (
++          <p className="p-10 text-center text-[13.5px] text-pm-muted">No versions yet. They appear when applications log a line such as “Exe Started. Version 2.4.1”, or when one is recorded by hand.</p>
++        ) : (
++          <div className="overflow-x-auto"><table className="w-full min-w-[720px] border-collapse text-[13px]">
++            <thead><tr className="bg-pm-surface2 text-left">
++              <th className="sticky left-0 z-10 bg-pm-surface2 px-4 py-3 text-[12px] font-bold text-pm-muted">Application</th>
++              {data.columns.map((c) => (
++                <th key={c.code} className={`px-4 py-3 text-[12px] font-bold ${c.reference ? "bg-pm-accentbg text-pm-accent" : "text-pm-muted"}`}>{c.name}{c.reference && <div className="text-[10.5px] font-semibold uppercase tracking-wide">Production reference</div>}</th>
++              ))}
++            </tr></thead>
++            <tbody>{data.rows.map((r) => (
++              <tr key={r.application} className="border-t border-pm-border" data-testid={`ver-${r.application}`}>
++                <td className="sticky left-0 z-10 bg-pm-surface px-4 py-3 font-semibold text-pm-text">{r.application}</td>
++                {data.columns.map((c) => {
++                  const cell = r.cells[c.code];
++                  return (
++                    <td key={c.code} className={`px-4 py-3 align-top ${c.reference ? "bg-pm-accentbg/40" : ""}`}>
++                      {!cell ? <span className="text-pm-muted">—</span> : !cell.version ? <span className="text-[12px] text-pm-muted">runs · version not reported</span> : (
++                        <button className="text-left" onClick={() => setHist({ broker: c.code, app: r.application })} title="Version history">
++                          <span className="font-mono text-[14px] font-bold text-pm-text">{cell.version}</span>
++                          {cell.vs_reference && <span className={`ml-2 rounded-md px-1.5 py-0.5 text-[10.5px] font-bold ${VS[cell.vs_reference][1]}`}>{VS[cell.vs_reference][0]}</span>}
++                          <div className="text-[11.5px] text-pm-muted">since {fmtStamp(cell.since, tz).replace(/, \d\d:\d\d:\d\d.*/, "")}{cell.source === "MANUAL" ? " · by hand" : ""}</div>
++                        </button>
++                      )}
++                    </td>
++                  );
++                })}
++              </tr>))}</tbody>
++          </table></div>
++        )}
++      </section>
++      <p className="mt-3 text-[12px] text-pm-muted">Click a version to see its history. “Behind” means older than the ModernAlgos production version.</p>
++      {hist && <HistoryPanel {...hist} onClose={() => setHist(null)} />}
++      {adding && data && <AddVersion columns={data.columns} apps={data.rows.map((r) => r.application)} onClose={() => setAdding(false)} onSaved={() => { setAdding(false); void reload(); }} />}
++    </div>
++  );
++}
++
++function HistoryPanel({ broker, app, onClose }: { broker: string; app: string; onClose: () => void }) {
++  const { tz } = useLive();
++  const { data } = useFetch<Hist>("/versions/history", { broker, application: app });
++  return (
++    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-3" onClick={onClose} role="dialog" aria-modal="true" data-testid="history-panel">
++      <div className="w-full max-w-[640px] rounded-2xl bg-pm-surface p-5 shadow-2xl" onClick={(e) => e.stopPropagation()}>
++        <div className="mb-4 flex items-start justify-between"><div><div className="flex items-center gap-2 text-[17px] font-bold text-pm-text"><History className="h-5 w-5 text-pm-accent" />{app}</div><div className="text-[13px] text-pm-muted">{broker} · version history</div></div>
++          <button onClick={onClose} aria-label="Close" className="rounded-lg p-1.5 text-pm-muted hover:bg-pm-surface2"><X className="h-5 w-5" /></button></div>
++        <ol className="space-y-3">{(data?.items ?? []).map((h, i) => (
++          <li key={i} className="rounded-xl border border-pm-border p-3">
++            <div className="flex flex-wrap items-baseline gap-2"><span className="font-mono text-[15px] font-bold text-pm-text">{h.version}</span>{i === 0 && <span className="rounded-md bg-pm-okbg px-1.5 text-[11px] font-bold text-pm-ok">current</span>}
++              <span className="text-[12px] text-pm-muted">{fmtStamp(h.from, tz)} → {i === 0 ? "now" : fmtStamp(h.last_seen, tz)} · {h.source === "MANUAL" ? `recorded by ${h.recorded_by}` : "from logs"}</span></div>
++            {h.note && <div className="mt-1 text-[12.5px] text-pm-text">{h.note}</div>}
++            {h.sample && <div className="mt-1 truncate font-mono text-[11.5px] text-pm-muted" title={h.sample}>{h.sample}</div>}
++          </li>))}</ol>
++      </div>
++    </div>
++  );
++}
++
++function AddVersion({ columns, apps, onClose, onSaved }: { columns: Matrix["columns"]; apps: string[]; onClose: () => void; onSaved: () => void }) {
++  const [f, setF] = useState({ broker_code: columns[0]?.code ?? "", application: "", version: "", note: "" });
++  const { busy, run } = useAction();
++  const okV = /^\s*[vV]?\d+(\.\d+){0,3}([-+ ._]?[A-Za-z0-9]+)*\s*$/.test(f.version);
++  return (
++    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-3" onClick={onClose} role="dialog" aria-modal="true">
++      <div className="w-full max-w-[520px] space-y-3 rounded-2xl bg-pm-surface p-5 shadow-2xl" onClick={(e) => e.stopPropagation()}>
++        <div className="text-[17px] font-bold text-pm-text">Record a version</div>
++        <select className={pmInput} value={f.broker_code} onChange={(e) => setF({ ...f, broker_code: e.target.value })} aria-label="Broker">{columns.map((c) => <option key={c.code} value={c.code}>{c.name}</option>)}</select>
++        <input className={pmInput} list="ver-apps" placeholder="Application, e.g. AT_Trades" value={f.application} onChange={(e) => setF({ ...f, application: e.target.value })} aria-label="Application" />
++        <datalist id="ver-apps">{apps.map((a) => <option key={a} value={a} />)}</datalist>
++        <input className={pmInput} placeholder="Version, e.g. 2.5.0" value={f.version} onChange={(e) => setF({ ...f, version: e.target.value })} aria-label="Version" />
++        {f.version.trim() && !okV && <div className="-mt-1 text-[12.5px] text-pm-bad" data-testid="version-hint">A version starts with a number, e.g. 2.5.0, v2.5 or 2.5.0-beta1.</div>}
++        <input className={pmInput} placeholder="Note (optional), e.g. deployed by release team" value={f.note} onChange={(e) => setF({ ...f, note: e.target.value })} aria-label="Note" />
++        <div className="flex justify-end gap-2 pt-1">
++          <button className={`${pmBtn} bg-pm-surface2 text-pm-text`} onClick={onClose}>Cancel</button>
++          <button className={`${pmBtn} bg-pm-accent text-white`} disabled={busy || !f.application.trim() || !okV}
++            onClick={async () => { if (await run(() => api.post("/versions", f), "Version recorded")) onSaved(); }}><Save className="h-4 w-4" />Save</button>
++        </div>
++      </div>
++    </div>
++  );
++}
+diff -ruN a/frontend/src/routes/AppRoutes.tsx b/frontend/src/routes/AppRoutes.tsx
+--- a/frontend/src/routes/AppRoutes.tsx	2026-11-26 11:31:35.550841928 +0000
++++ b/frontend/src/routes/AppRoutes.tsx	2026-11-26 11:59:37.355493484 +0000
+@@ -13,6 +13,9 @@
+ const ServerHealth = lazy(() => import("@/pages/premium/ServerHealthPage"));
+ const OverviewServers = lazy(() => import("@/pages/premium/OverviewServerHealthPage"));
+ const ServerSetup = lazy(() => import("@/pages/premium/ServerSetupPage"));
++const Clients = lazy(() => import("@/pages/premium/ClientsPage"));
++const Versions = lazy(() => import("@/pages/premium/VersionsPage"));
++const ReportsAlerts = lazy(() => import("@/pages/premium/ReportsAlertsPage"));
+ 
+ function RequireAuth({ children }: { children: ReactNode }) {
+   const { user, loading } = useAuth();
+@@ -39,6 +42,9 @@
+           <Route path="broker/:code/app/:id" element={<AppHistory />} />
+           <Route path="broker/:code/servers" element={<ServerHealth />} />
+           <Route path="servers" element={<OverviewServers />} />
++          <Route path="broker/:code/clients" element={<Clients />} />
++          <Route path="versions" element={<Versions />} />
++          <Route path="reports" element={<ReportsAlerts />} />
+           <Route path="servers/setup" element={<Perm p="settings.manage"><ServerSetup /></Perm>} />
+           <Route path="users" element={<Perm p="users.manage"><UsersAccess /></Perm>} />
+           <Route path="settings" element={<SimpleSettings />} />

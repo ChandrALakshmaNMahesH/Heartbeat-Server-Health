@@ -1,0 +1,47 @@
+[
+ [
+  "menu has only Overview, brokers, status, Users & Access, Settings",
+  true,
+  "HEARTBEAT MONITOR | Overview | BROKERS | 4 | Kedia | Modern Algos | 1 | Sushil Finance | Univest | STATUS & ACCESS | Elasticsearch | Connected | Monitoring engine | Running | Users & Access | Settings | Light mode | AD | Platform Administrator | super admin"
+ ],
+ [
+  "old admin URLs go back to the home dashboard",
+  true,
+  ""
+ ],
+ [
+  "user added with broker access",
+  true,
+  "RA | Ravi (Kedia desk) | ravi \u00b7 never signed in | Viewer | Kedia, Univest | Active"
+ ],
+ [
+  "settings show 30 / 30 / 10",
+  true,
+  ""
+ ],
+ [
+  "viewer sees ONLY Kedia and Univest",
+  true,
+  "['broker-card-KEDIA', 'broker-card-UNIVEST']"
+ ],
+ [
+  "viewer has no Users & Access, only My Account",
+  true,
+  ""
+ ],
+ [
+  "viewer cannot open another broker's dashboard",
+  true,
+  ""
+ ],
+ [
+  "viewer is sent home from /users",
+  true,
+  ""
+ ],
+ [
+  "no page errors",
+  true,
+  "[]"
+ ]
+]

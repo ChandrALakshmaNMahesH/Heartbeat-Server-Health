@@ -1,0 +1,88 @@
+"""String enumerations stored as VARCHAR (portable, migration-friendly)."""
+from __future__ import annotations
+
+from enum import StrEnum
+
+
+class AppStatus(StrEnum):
+    HEALTHY = "HEALTHY"
+    UNHEALTHY = "UNHEALTHY"
+    UNKNOWN = "UNKNOWN"
+    DISABLED = "DISABLED"
+    PENDING_APPROVAL = "PENDING_APPROVAL"
+
+
+class ApprovalStatus(StrEnum):
+    APPROVED = "APPROVED"
+    PENDING_APPROVAL = "PENDING_APPROVAL"
+
+
+class SourceStatus(StrEnum):
+    CONFIRMED = "CONFIRMED"
+    PROBABLE = "PROBABLE"
+    UNRESOLVED = "UNRESOLVED"
+    CONFLICTING = "CONFLICTING"
+    IGNORED = "IGNORED"
+
+
+class MappingStatus(StrEnum):
+    UNMAPPED = "UNMAPPED"
+    PENDING = "PENDING"
+    CONFIRMED = "CONFIRMED"
+    REJECTED = "REJECTED"
+    CONFLICTING = "CONFLICTING"
+
+
+class DiscoveryStatus(StrEnum):
+    PENDING_APPROVAL = "PENDING_APPROVAL"
+    APPROVED = "APPROVED"
+    REJECTED = "REJECTED"
+
+
+class DiscoveryType(StrEnum):
+    NEW_APPLICATION = "NEW_APPLICATION"
+    NEW_SOURCE = "NEW_SOURCE"
+    UNKNOWN_BROKER = "UNKNOWN_BROKER"
+
+
+class HostDiscoveryStatus(StrEnum):
+    DISCOVERED = "DISCOVERED"
+    MANUAL = "MANUAL"
+
+
+class HeartbeatEventType(StrEnum):
+    HEARTBEAT = "HEARTBEAT"
+    STATUS_CHANGE = "STATUS_CHANGE"
+    MONITOR_ERROR = "MONITOR_ERROR"
+
+
+class AlertType(StrEnum):
+    HEARTBEAT_TIMEOUT = "HEARTBEAT_TIMEOUT"
+    HEARTBEAT_RECOVERY = "HEARTBEAT_RECOVERY"
+    ELASTICSEARCH_CONNECTION_FAILURE = "ELASTICSEARCH_CONNECTION_FAILURE"
+    DATABASE_CONNECTION_FAILURE = "DATABASE_CONNECTION_FAILURE"
+    MONITORING_WORKER_FAILURE = "MONITORING_WORKER_FAILURE"
+    DISCOVERY_WORKER_FAILURE = "DISCOVERY_WORKER_FAILURE"
+
+
+class AlertSeverity(StrEnum):
+    CRITICAL = "CRITICAL"
+    WARNING = "WARNING"
+    INFO = "INFO"
+
+
+class AlertStatus(StrEnum):
+    OPEN = "OPEN"
+    RESOLVED = "RESOLVED"
+
+
+class ScanKind(StrEnum):
+    INVESTIGATION = "INVESTIGATION"
+    DISCOVERY = "DISCOVERY"
+
+
+class ScanStatus(StrEnum):
+    RUNNING = "RUNNING"
+    SUCCESS = "SUCCESS"
+    PARTIAL = "PARTIAL"
+    FAILED = "FAILED"

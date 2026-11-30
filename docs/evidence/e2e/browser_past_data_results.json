@@ -1,0 +1,27 @@
+[
+ [
+  "app that last ran 4 days ago was found from past logs and shows its last heartbeat",
+  true,
+  "WeeklySettlement | ! | HEARTBEAT NOT OK | Last heartbeat | 11 Nov, 22:05:53 IST | Time elapsed | 4 days ago | Expected every | 30 s \u00b7 timeout 30 s | Monitoring | Active | History \u2192"
+ ],
+ [
+  "history page opens from the card",
+  true,
+  ""
+ ],
+ [
+  "30-day view shows first seen and errors",
+  true,
+  ""
+ ],
+ [
+  "settings show 7 days of past logs for detection",
+  true,
+  "7"
+ ],
+ [
+  "no page errors",
+  true,
+  "[]"
+ ]
+]

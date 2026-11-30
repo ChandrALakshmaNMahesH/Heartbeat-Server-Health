@@ -1,0 +1,1551 @@
+diff -ruN -x '*.gif' b28/backend/app/__init__.py b29/backend/app/__init__.py
+--- b28/backend/app/__init__.py	2026-11-30 05:31:23.058126359 +0000
++++ b29/backend/app/__init__.py	2026-11-30 06:10:38.357245301 +0000
+@@ -1,3 +1,3 @@
+ """Modern Algos Multi-Broker Heartbeat Monitoring Platform - backend package."""
+ 
+-__version__ = "2.8.0"
++__version__ = "2.9.0"
+diff -ruN -x '*.gif' b28/backend/app/api/v1/clients.py b29/backend/app/api/v1/clients.py
+--- b28/backend/app/api/v1/clients.py	2026-11-30 05:31:23.051480868 +0000
++++ b29/backend/app/api/v1/clients.py	2026-11-30 06:10:38.337384045 +0000
+@@ -52,6 +52,18 @@
+     return out
+ 
+ 
++@router.get("/brokers/{broker_id}/general-logs", summary="This broker's log lines that belong to no client (latest 300)")
++def general_logs(broker_id: int, days: int = Query(1, ge=1, le=90), app: str | None = None,
++                 q: str | None = Query(None, max_length=100), errors: bool = False, heartbeats: bool = False,
++                 scope: AccessScope = Depends(require_perm(P_READ)), db: Session = Depends(get_db),
++                 es: ESGateway = Depends(get_es)):
++    b = _broker(db, scope, broker_id)
++    try:
++        return log_scan.general_logs(db, es, b, days, app, q, errors, hide_heartbeats=not heartbeats)
++    except ElasticsearchUnavailable as exc:
++        raise AppError(503, "elasticsearch_unavailable", "Elasticsearch is unavailable; logs cannot be read now") from exc
++
++
+ class PatternTestIn(BaseModel):
+     kind: str = Field(..., pattern="^(clients|versions)$")
+     pattern: str = Field(..., min_length=1, max_length=300)
+diff -ruN -x '*.gif' b28/backend/app/api/v1/server_health.py b29/backend/app/api/v1/server_health.py
+--- b28/backend/app/api/v1/server_health.py	2026-11-30 05:31:23.051305844 +0000
++++ b29/backend/app/api/v1/server_health.py	2026-11-30 06:10:38.340220882 +0000
+@@ -6,6 +6,7 @@
+ from sqlalchemy.orm import Session
+ 
+ from app.api.deps import AccessScope, client_ip, get_db, require_perm
++from app.core.config import get_settings
+ from app.core.errors import AppError, BadRequest, NotFound
+ from app.core.permissions import P_READ, P_SETTINGS_MANAGE
+ from app.integrations.prometheus.client import PromGateway, PrometheusQueryError, PrometheusUnavailable, get_prom_gateway
+@@ -56,6 +57,27 @@
+         raise BadRequest(f"Prometheus query failed: {exc}") from exc
+ 
+ 
++@router.get("/server-health/servers/{server_id}/patterns", summary="Busiest hours and spikes of one server (CPU, memory)")
++def server_patterns(server_id: str, days: int = Query(7), scope: AccessScope = Depends(require_perm(P_READ)),
++                    db: Session = Depends(get_db), prom: PromGateway = Depends(get_prom)):
++    if days not in sh.PATTERN_DAYS:
++        raise BadRequest("days must be one of " + ", ".join(map(str, sh.PATTERN_DAYS)))
++    if not scope.can(P_SETTINGS_MANAGE):
++        code = (dict(get_setting(db, "metrics.server_brokers") or {}).get(server_id) or "").upper()
++        b = db.query(Broker).filter(Broker.code == code).one_or_none() if code else None
++        if b is None or not scope.can_see_broker(b.id):
++            raise NotFound("Server")
++    try:
++        out = sh.patterns(db, prom, server_id, days, get_settings().app_timezone)
++    except PrometheusUnavailable as exc:
++        raise _down(exc) from exc
++    except PrometheusQueryError as exc:
++        raise BadRequest(f"Prometheus query failed: {exc}") from exc
++    if out is None:
++        raise NotFound("Server")
++    return out
++
++
+ @router.get("/servers", summary="Servers found in Prometheus, with the broker each one is shown under (admins)")
+ def list_servers(scope: AccessScope = Depends(require_perm(P_SETTINGS_MANAGE)), db: Session = Depends(get_db),
+                  prom: PromGateway = Depends(get_prom)):
+diff -ruN -x '*.gif' b28/backend/app/monitoring/log_scan.py b29/backend/app/monitoring/log_scan.py
+--- b28/backend/app/monitoring/log_scan.py	2026-11-30 05:31:23.056408853 +0000
++++ b29/backend/app/monitoring/log_scan.py	2026-11-30 06:10:38.353556286 +0000
+@@ -22,7 +22,7 @@
+ from app.core.config import get_settings
+ from app.integrations.elasticsearch.client import ESGateway, scrub
+ from app.integrations.elasticsearch.fields import FieldInfo, first_scalar, get_path, parse_es_time, time_range_filter
+-from app.models import AppVersion, Broker, ClientCode, WorkerStatus
++from app.models import Application, AppVersion, Broker, ClientCode, WorkerStatus
+ from app.monitoring.engine import HeartbeatEngine
+ from app.services.settings_service import get_setting
+ 
+@@ -208,11 +208,46 @@
+ # ----------------------------------------------------------- client logs
+ def client_logs(db: Session, es: ESGateway, broker: Broker, code: str, days: int, app: str | None, limit: int = 300) -> dict:
+     """Every log line of one broker that mentions the client code (newest first), plus counts per application."""
++    out = _search(es, broker, days, app, lambda sc: [contains(sc.msg, code)], lambda sc: [], limit)
++    return {"code": code, **out}
++
++
++ERROR_WORDS = ("error", "exception", "failed", "failure", "fatal", "timeout")
++
++
++def general_logs(db: Session, es: ESGateway, broker: Broker, days: int, app: str | None, text: str | None,
++                 errors_only: bool, hide_heartbeats: bool, limit: int = 300) -> dict:
++    """A broker's log lines that belong to no client (no client-code keyword), newest first.
++
++    Optional: only lines containing `text`, only error-like lines, and heartbeat lines left out."""
++    keyword = str(get_setting(db, "clients.keyword") or "clientcode")
++    beats = set()
++    if hide_heartbeats:
++        beats = {broker.default_heartbeat_message or "HeartBeat : OK"}
++        beats |= {a.expected_heartbeat_message for a in db.query(Application).filter(Application.broker_id == broker.id)
++                  if a.expected_heartbeat_message}
++
++    def must(sc: Scope) -> list:
++        out = [contains(sc.msg, text.strip())] if text and text.strip() else []
++        if errors_only:
++            out.append({"bool": {"should": [contains(sc.msg, w) for w in ERROR_WORDS], "minimum_should_match": 1}})
++        return out
++
++    def must_not(sc: Scope) -> list:
++        return [contains(sc.msg, keyword)] + [contains(sc.msg, m) for m in sorted(beats)]
++
++    return {"keyword": keyword, **_search(es, broker, days, app, must, must_not, limit)}
++
++
++def _search(es: ESGateway, broker: Broker, days: int, app: str | None, must, must_not, limit: int) -> dict:
+     now = datetime.now().astimezone()
+     since = now - timedelta(days=days)
+     lines, per_app = [], {}
+     for sc in broker_scopes(es, broker):
+-        q = {"bool": {"filter": [*sc.filters, time_range_filter(sc.ts.field, since, now), contains(sc.msg, code)]}}
++        q = {"bool": {"filter": [*sc.filters, time_range_filter(sc.ts.field, since, now), *must(sc)]}}
++        excl = must_not(sc)
++        if excl:
++            q["bool"]["must_not"] = excl
+         if app and sc.app:
+             q["bool"]["filter"].append({"term": {sc.app.agg_field: app}} if sc.app.agg_field
+                                        else {"match_phrase": {sc.app.field: app}})
+@@ -231,8 +266,7 @@
+             m = first_scalar(get_path(s, sc.msg.field))
+             lines.append({"time": t.isoformat() if t else None, "application": a, "message": str(m)[:1000] if m is not None else None})
+     lines.sort(key=lambda x: x["time"] or "", reverse=True)
+-    return {"code": code, "days": days, "applications": [{"name": k, "lines": v} for k, v in
+-                                                         sorted(per_app.items(), key=lambda kv: -kv[1])],
++    return {"days": days, "applications": [{"name": k, "lines": v} for k, v in sorted(per_app.items(), key=lambda kv: -kv[1])],
+             "lines": lines[:limit]}
+ 
+ 
+diff -ruN -x '*.gif' b28/backend/app/monitoring/server_health.py b29/backend/app/monitoring/server_health.py
+--- b28/backend/app/monitoring/server_health.py	2026-11-30 05:31:23.056813096 +0000
++++ b29/backend/app/monitoring/server_health.py	2026-11-30 06:10:38.354088792 +0000
+@@ -14,6 +14,7 @@
+ import re
+ import threading
+ import time
++from datetime import datetime, timezone
+ 
+ from sqlalchemy.orm import Session
+ 
+@@ -328,3 +329,72 @@
+         o["targets"] += 1
+         o["up"] += 1 if _num(r["value"][1]) == 1.0 else 0
+     return sorted(out.values(), key=lambda x: x["job"])
++
++
++# ------------------------------------------------------------- patterns (2.9.0)
++PATTERN_DAYS = (1, 7, 14)
++
++
++def _pattern(points: list[tuple[float, float]], tz: str, step: float) -> dict:
++    """Busiest hours of the day and unusual spikes in one series of percentages."""
++    from statistics import mean, pstdev
++    from zoneinfo import ZoneInfo
++
++    vals = [v for _, v in points]
++    if not vals:
++        return {"avg": None, "peak": None, "hours": [None] * 24, "busiest": [], "quietest": None, "spikes": []}
++    z = ZoneInfo(tz)
++    by_hour: dict[int, list[float]] = {}
++    for t, val in points:
++        by_hour.setdefault(datetime.fromtimestamp(t, z).hour, []).append(val)
++    hours = [round(mean(by_hour[h]), 1) if h in by_hour else None for h in range(24)]
++    ranked = sorted((h for h in range(24) if hours[h] is not None), key=lambda h: -hours[h])
++    avg = mean(vals)
++    # a spike is a reading far above what this server normally shows at that hour of the day,
++    # so a busy hour that comes back every day is a "busiest hour", not a spike
++    from statistics import median
++    base = {h: median(v) for h, v in by_hour.items()}
++    resid = [val - base[datetime.fromtimestamp(t, z).hour] for t, val in points]
++    rise = max(20.0, 3 * pstdev(resid))
++    line = round(avg + rise, 1)
++    spikes, cur = [], None
++    for (t, val), r in zip(points, resid):
++        if r >= rise and val >= 40:
++            if cur and t - cur["end"] <= step * 1.5:
++                cur["end"] = t
++                if val > cur["peak"]:
++                    cur["peak"], cur["at"] = val, t
++            else:
++                cur = {"start": t, "end": t, "peak": val, "at": t}
++                spikes.append(cur)
++        elif cur and t - cur["end"] > step * 1.5:
++            cur = None
++    pk_t, pk_v = max(points, key=lambda p: p[1])
++    iso = lambda t: datetime.fromtimestamp(t, timezone.utc).isoformat()  # noqa: E731
++    return {"avg": round(avg, 1), "peak": {"value": round(pk_v, 1), "at": iso(pk_t)}, "hours": hours,
++            "busiest": ranked[:3], "quietest": ranked[-1] if ranked else None, "spike_line": round(line, 1),
++            "spikes": [{"start": iso(s["start"]), "end": iso(s["end"] + step), "peak": round(s["peak"], 1), "at": iso(s["at"])}
++                       for s in spikes][-10:][::-1]}
++
++
++def patterns(db: Session, prom: PromGateway, server_id: str, days: int, tz: str) -> dict | None:
++    """CPU and memory over the last days: average per hour of day (busiest hours) and spikes."""
++    srv = next((s for s in discover(prom) if s["id"] == server_id), None)
++    if srv is None:
++        return None
++    end = time.time()
++    span = days * 86400
++    step = max(60.0, round(span / 1000 / 60) * 60)            # about 1000 points
++    window = f"{int(max(120, step * 2))}s"
++    kind, inst = srv["kind"], [srv["instance"]]
++    mem_q = f"100 * (1 - {_q(kind, 'free', inst)} / {_q(kind, 'total', inst)})"
++
++    def series(q: str) -> list[tuple[float, float]]:
++        rows = prom.query_range(q, end - span, end, step)
++        return [(float(t), float(v)) for t, v in (rows[0].get("values", []) if rows else []) if _num(v) is not None]
++
++    def run():
++        return {"server_id": server_id, "days": days, "step_seconds": step, "timezone": tz,
++                "cpu": _pattern(series(_q(kind, "cpu", inst, window)), tz, step),
++                "memory": _pattern(series(mem_q), tz, step)}
++    return _cached(("patterns", server_id, days), run)  # type: ignore[return-value]
+diff -ruN -x '*.gif' b28/backend/app/services/email_templates.py b29/backend/app/services/email_templates.py
+--- b28/backend/app/services/email_templates.py	2026-11-30 05:31:23.054049361 +0000
++++ b29/backend/app/services/email_templates.py	2026-11-30 06:10:38.349621729 +0000
+@@ -295,8 +295,21 @@
+ 
+ 
+ def _section(title: str, inner: str) -> str:
+-    return (f'<tr><td style="padding:20px 28px 8px;font-size:15px;font-weight:700;color:{INK}">{e(title)}</td></tr>'
+-            f'<tr><td style="padding:0 28px">{inner}</td></tr>')
++    head = f'<tr><td style="padding:18px 28px 8px;font-size:14px;font-weight:700;color:{INK}">{e(title)}</td></tr>' if title else \
++        '<tr><td style="padding:12px 0 0"></td></tr>'
++    return head + f'<tr><td style="padding:0 28px">{inner}</td></tr>'
++
++
++def _part(n: int, title: str, summary: str, page_break: bool = False) -> str:
++    """A numbered part of the report (1 heartbeats, 2 servers); part 2 starts a new page when printed."""
++    brk = "page-break-before:always;break-before:page;" if page_break else ""
++    return (f'<tr><td style="{brk}padding:{30 if page_break else 22}px 28px 0">'
++            f'<table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr>'
++            f'<td style="background:{NAVY};border-radius:10px;padding:14px 18px">'
++            f'<span style="display:inline-block;width:26px;height:26px;line-height:26px;border-radius:13px;background:#ffffff;color:{NAVY};'
++            f'font-size:13px;font-weight:800;text-align:center;margin-right:10px">{n}</span>'
++            f'<span style="color:#ffffff;font-size:17px;font-weight:800;vertical-align:middle">{e(title)}</span>'
++            f'<div style="color:#cfe0f2;font-size:12.5px;margin-top:6px">{e(summary)}</div></td></tr></table></td></tr>')
+ 
+ 
+ def _dot(ok: bool) -> str:
+@@ -319,30 +332,37 @@
+             ("Applications up", f"{apps_total - apps_down}/{apps_total}" if apps_total else "—"),
+             ("Open resource alerts", str(open_alerts))]
+     parts = []
+-    if servers:
+-        rows = []
+-        for s in servers:
+-            mem = s.get("memory") or {}
+-            drives = "<br>".join(f'{e(d["name"])} <span style="color:{_pct_colour(d.get("used_pct"), warn, crit)};font-weight:700">'
+-                                 f'{fmt_pct(d.get("used_pct"))}</span>' for d in s.get("disks", [])) or "—"
+-            rows.append([
+-                f'<b>{e(s["name"])}</b>' + (f'<br><span style="color:{MUTED};font-size:11.5px">{e(s.get("broker_name") or "")}</span>' if s.get("broker_name") else ""),
+-                _dot(bool(s.get("up"))),
+-                f'<span style="color:{_pct_colour(s.get("cpu_pct"), warn, crit)};font-weight:700">{fmt_pct(s.get("cpu_pct"))}</span>',
+-                f'<span style="color:{_pct_colour(mem.get("used_pct"), warn, crit)};font-weight:700">{fmt_pct(mem.get("used_pct"))}</span>'
+-                f'<br><span style="color:{MUTED};font-size:11.5px">{fmt_bytes(mem.get("available_bytes"))} free</span>',
+-                f'<span style="color:{_pct_colour((s.get("swap") or {}).get("used_pct"), warn, crit)};font-weight:700">{fmt_pct((s.get("swap") or {}).get("used_pct"))}</span>',
+-                drives])
+-        parts.append(_section("Servers", _grid(["Server", "Status", "CPU", "Memory", "Page file", "Disks"], rows)))
+-    else:
+-        parts.append(_section("Servers", f'<div style="color:{MUTED};font-size:13px">No servers are linked yet.</div>'))
++    # Page 1: application heartbeats (running / stopped per broker)
++    parts.append(_part(1, "Application heartbeats", f"{apps_total - apps_down} of {apps_total} applications running" if apps_total else "No applications yet"))
+     if brokers:
+         rows = []
+         for b in brokers:
+             down = ", ".join(e(a) for a in b["down_apps"][:12]) + (" …" if len(b["down_apps"]) > 12 else "")
+             rows.append([f'<b>{e(b["name"])}</b>', str(b["total"]), f'<span style="color:{GREEN};font-weight:700">{b["up"]}</span>',
+                          f'<span style="color:{RED if b["down"] else INK};font-weight:700">{b["down"]}</span>', down or "—"])
+-        parts.append(_section("Application heartbeats", _grid(["Broker", "Apps", "Up", "Down", "Down applications"], rows, {1, 2, 3})))
++        parts.append(_section("", _grid(["Broker", "Apps", "Running", "Stopped", "Stopped applications"], rows, {1, 2, 3})))
++    # Page 2: server health, grouped by broker
++    parts.append(_part(2, "Server health", f"{up} of {len(servers)} servers up" if servers else "No servers linked yet", page_break=True))
++    if servers:
++        groups: dict[str, list[dict]] = {}
++        for s in servers:
++            groups.setdefault(s.get("broker_name") or "Not linked to a broker", []).append(s)
++        for gname, items in sorted(groups.items(), key=lambda kv: (kv[0] == "Not linked to a broker", kv[0])):
++            rows = []
++            for s in items:
++                mem = s.get("memory") or {}
++                drives = "<br>".join(f'{e(d["name"])} <span style="color:{_pct_colour(d.get("used_pct"), warn, crit)};font-weight:700">'
++                                     f'{fmt_pct(d.get("used_pct"))}</span>' for d in s.get("disks", [])) or "—"
++                rows.append([
++                    f'<b>{e(s["name"])}</b>',
++                    _dot(bool(s.get("up"))),
++                    f'<span style="color:{_pct_colour(s.get("cpu_pct"), warn, crit)};font-weight:700">{fmt_pct(s.get("cpu_pct"))}</span>',
++                    f'<span style="color:{_pct_colour(mem.get("used_pct"), warn, crit)};font-weight:700">{fmt_pct(mem.get("used_pct"))}</span>'
++                    f'<br><span style="color:{MUTED};font-size:11.5px">{fmt_bytes(mem.get("available_bytes"))} free</span>',
++                    f'<span style="color:{_pct_colour((s.get("swap") or {}).get("used_pct"), warn, crit)};font-weight:700">{fmt_pct((s.get("swap") or {}).get("used_pct"))}</span>',
++                    drives])
++            parts.append(_section(f"{gname} — {sum(1 for s in items if s.get('up'))}/{len(items)} up",
++                                  _grid(["Server", "Status", "CPU", "Memory", "Page file", "Disks"], rows)))
+     legend = (f'<tr><td style="padding:10px 28px 0;font-size:11px;color:{MUTED}">Colours: green below {warn:.0f}%, '
+               f'amber from {warn:.0f}%, red from {crit:.0f}%.</td></tr>')
+     html = layout(colour=colour, section="Server Health<br>Report", title=audience_name, subtitle=f"{label} report · {date}",
+diff -ruN -x '*.gif' b28/frontend/src/components/premium/BrokerTabs.tsx b29/frontend/src/components/premium/BrokerTabs.tsx
+--- b28/frontend/src/components/premium/BrokerTabs.tsx	2026-11-30 05:31:23.060700131 +0000
++++ b29/frontend/src/components/premium/BrokerTabs.tsx	2026-11-30 06:10:38.361405727 +0000
+@@ -1,20 +1,21 @@
+ import { NavLink } from "react-router-dom";
+-import { Activity, Gauge, Users } from "lucide-react";
++import { Activity, Gauge, LayoutGrid, Users } from "lucide-react";
+ import { useAuth } from "@/contexts/AuthContext";
+ import type { LiveBroker } from "@/live/types";
+ 
+-/** Heartbeat | Server Health switch shown on a broker's pages. */
++/** Overview | Heartbeat | Server Health | Logs switch shown on a broker's pages. */
+ export function BrokerTabs({ broker }: { broker: LiveBroker }) {
+   const { can } = useAuth();
+   const health = (broker.servers ?? 0) > 0 || can("settings.manage");
+   const base = `/broker/${encodeURIComponent(broker.code)}`;
+   const cls = ({ isActive }: { isActive: boolean }) =>
+-    `flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[13px] font-semibold transition ${isActive ? "bg-pm-surface text-pm-text shadow-sm" : "text-pm-muted hover:text-pm-text"}`;
++    `flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-1.5 text-[13px] font-semibold transition ${isActive ? "bg-pm-surface text-pm-text shadow-sm" : "text-pm-muted hover:text-pm-text"}`;
+   return (
+-    <nav className="flex rounded-xl bg-pm-surface2 p-1" aria-label="Broker views">
+-      <NavLink to={base} end className={cls} data-testid="tab-heartbeat"><Activity className="h-4 w-4" />Heartbeat</NavLink>
++    <nav className="flex max-w-full overflow-x-auto rounded-xl bg-pm-surface2 p-1 [scrollbar-width:none]" aria-label="Broker views">
++      <NavLink to={base} end className={cls} data-testid="tab-overview"><LayoutGrid className="h-4 w-4" />Overview</NavLink>
++      <NavLink to={`${base}/heartbeat`} className={cls} data-testid="tab-heartbeat"><Activity className="h-4 w-4" />Heartbeat</NavLink>
+       {health && <NavLink to={`${base}/servers`} className={cls} data-testid="tab-servers"><Gauge className="h-4 w-4" />Server Health</NavLink>}
+-      <NavLink to={`${base}/clients`} className={cls} data-testid="tab-clients"><Users className="h-4 w-4" />Clients</NavLink>
++      <NavLink to={`${base}/clients`} className={cls} data-testid="tab-clients"><Users className="h-4 w-4" />Logs</NavLink>
+     </nav>
+   );
+ }
+diff -ruN -x '*.gif' b28/frontend/src/components/premium/Intro.tsx b29/frontend/src/components/premium/Intro.tsx
+--- b28/frontend/src/components/premium/Intro.tsx	1970-01-01 00:00:00.000000000 +0000
++++ b29/frontend/src/components/premium/Intro.tsx	2026-11-30 06:10:38.361450857 +0000
+@@ -0,0 +1,47 @@
++import { useEffect, useState } from "react";
++
++const KEY = "ma.intro.shown";
++
++/** Opening logo reveal, once per browser session (after sign-in): a heartbeat trace draws across a dark
++ *  stage, the Modern Algos mark lands on its peak, the name tracks in with a light sweep, then the stage
++ *  lifts away. Click or Esc skips it; it never plays when the system asks for reduced motion. */
++export function Intro() {
++  const [show, setShow] = useState(() => {
++    try {
++      if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return false;
++      return !sessionStorage.getItem(KEY);
++    } catch { return false; }
++  });
++  const [leaving, setLeaving] = useState(false);
++  useEffect(() => {
++    if (!show) return;
++    try { sessionStorage.setItem(KEY, "1"); } catch { /* private mode: plays again next time */ }
++    const t1 = setTimeout(() => setLeaving(true), 2900);
++    const t2 = setTimeout(() => setShow(false), 3600);
++    const esc = (e: KeyboardEvent) => { if (e.key === "Escape") { setLeaving(true); setTimeout(() => setShow(false), 500); } };
++    window.addEventListener("keydown", esc);
++    return () => { clearTimeout(t1); clearTimeout(t2); window.removeEventListener("keydown", esc); };
++  }, [show]);
++  if (!show) return null;
++  return (
++    <div className={`ma-intro ${leaving ? "ma-intro-leave" : ""}`} role="presentation" data-testid="intro"
++      onClick={() => { setLeaving(true); setTimeout(() => setShow(false), 500); }}>
++      <div className="ma-intro-grid" />
++      <svg className="ma-intro-trace" viewBox="0 0 1200 200" preserveAspectRatio="none" aria-hidden>
++        <defs>
++          <linearGradient id="ma-tr" x1="0" x2="1"><stop offset="0" stopColor="#3ccf8e" stopOpacity="0" /><stop offset=".35" stopColor="#3ccf8e" /><stop offset=".5" stopColor="#c9ffe6" /><stop offset=".65" stopColor="#3ccf8e" /><stop offset="1" stopColor="#2f74ff" stopOpacity="0" /></linearGradient>
++          <filter id="ma-glow" x="-20%" y="-50%" width="140%" height="200%"><feGaussianBlur stdDeviation="6" result="b" /><feMerge><feMergeNode in="b" /><feMergeNode in="SourceGraphic" /></feMerge></filter>
++        </defs>
++        <path className="ma-intro-path" filter="url(#ma-glow)" stroke="url(#ma-tr)" strokeWidth="3.5" fill="none" strokeLinecap="round" strokeLinejoin="round"
++          d="M0 120 H500 L525 120 L547 70 L572 165 L600 25 L628 150 L650 105 L672 120 H1200" />
++      </svg>
++      <div className="ma-intro-center">
++        <span className="ma-intro-ring" />
++        <img src="/brand/modern-algos-mark.png" alt="" className="ma-intro-mark" width={112} height={112} />
++        <div className="ma-intro-word" aria-label="Modern Algos">MODERN ALGOS<span className="ma-intro-shine" /></div>
++        <div className="ma-intro-sub">Heartbeat &amp; Server Health</div>
++      </div>
++      <span className="ma-intro-skip">Click or press Esc to skip</span>
++    </div>
++  );
++}
+diff -ruN -x '*.gif' b28/frontend/src/components/premium/LineChart.tsx b29/frontend/src/components/premium/LineChart.tsx
+--- b28/frontend/src/components/premium/LineChart.tsx	2026-11-30 05:31:23.060761193 +0000
++++ b29/frontend/src/components/premium/LineChart.tsx	2026-11-30 06:10:38.361416838 +0000
+@@ -45,32 +45,60 @@
+   const xt = Array.from({ length: 5 }, (_, i) => t0 + (i / 4) * (t1 - t0));
+   const ref0 = series[0]?.points ?? [];
+   const idx = hover === null ? null : ref0.reduce((best, p, i) => (Math.abs(x(p[0]) - hover) < Math.abs(x(ref0[best][0]) - hover) ? i : best), 0);
+-  const path = (pts: [number, number | null][]) => {
+-    let d = "", pen = false;
+-    for (const [t, v] of pts) {
+-      if (v === null) { pen = false; continue; }
+-      d += `${pen ? "L" : "M"}${x(t).toFixed(1)},${y(v).toFixed(1)}`; pen = true;
++  /** Smooth line (monotone cubic) through the points; gaps (null) break the line. */
++  const runs = (pts: [number, number | null][]) => {
++    const out: [number, number][][] = []; let cur: [number, number][] = [];
++    for (const [t, v] of pts) { if (v === null) { if (cur.length) out.push(cur); cur = []; } else cur.push([x(t), y(v)]); }
++    if (cur.length) out.push(cur);
++    return out;
++  };
++  const smooth = (p: [number, number][]) => {
++    if (p.length < 3) return p.map(([a, b], i) => `${i ? "L" : "M"}${a.toFixed(1)},${b.toFixed(1)}`).join("");
++    let d = `M${p[0][0].toFixed(1)},${p[0][1].toFixed(1)}`;
++    for (let i = 0; i < p.length - 1; i++) {
++      const p0 = p[Math.max(0, i - 1)], p1 = p[i], p2 = p[i + 1], p3 = p[Math.min(p.length - 1, i + 2)];
++      const c1x = p1[0] + (p2[0] - p0[0]) / 6, c1y = p1[1] + (p2[1] - p0[1]) / 6;
++      const c2x = p2[0] - (p3[0] - p1[0]) / 6, c2y = p2[1] - (p3[1] - p1[1]) / 6;
++      const lo = PT, hi = height - PB, cl = (v: number) => Math.min(hi, Math.max(lo, v));
++      d += `C${c1x.toFixed(1)},${cl(c1y).toFixed(1)} ${c2x.toFixed(1)},${cl(c2y).toFixed(1)} ${p2[0].toFixed(1)},${p2[1].toFixed(1)}`;
+     }
+     return d;
+   };
++  const path = (pts: [number, number | null][]) => runs(pts).map(smooth).join("");
++  const area = (pts: [number, number | null][]) => runs(pts).filter((p) => p.length > 1)
++    .map((p) => `${smooth(p)}L${p[p.length - 1][0].toFixed(1)},${height - PB}L${p[0][0].toFixed(1)},${height - PB}Z`).join("");
++  const uid = useMemo(() => Math.random().toString(36).slice(2, 8), []);
+   return (
+     <div ref={ref} className="relative select-none" role="img" aria-label={label}
+       onMouseMove={(e) => setHover(e.clientX - e.currentTarget.getBoundingClientRect().left)} onMouseLeave={() => setHover(null)}>
+       <svg width={W} height={height} className="block">
+         {ticks.map((v) => (
+           <g key={v}>
+-            <line x1={PL} x2={W - PR} y1={y(v)} y2={y(v)} className="stroke-pm-border" strokeDasharray={v ? "3 4" : undefined} />
++            <line x1={PL} x2={W - PR} y1={y(v)} y2={y(v)} className="stroke-pm-border" strokeOpacity={v ? 0.6 : 1} strokeDasharray={v ? "2 5" : undefined} />
+             <text x={PL - 6} y={y(v) + 3.5} textAnchor="end" className="fill-pm-muted text-[10.5px] tabular-nums">{fmt(v)}</text>
+           </g>
+         ))}
+         {xt.map((t, i) => (
+           <text key={i} x={x(t)} y={height - 6} textAnchor={i === 0 ? "start" : i === 4 ? "end" : "middle"} className="fill-pm-muted text-[10.5px]">{fmtTime(t, tz, longSpan)}</text>
+         ))}
+-        {series.map((s) => (
+-          <g key={s.name} className={s.cls}>
+-            <path d={path(s.points)} fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinejoin="round" />
+-          </g>
+-        ))}
++        {series.map((s, si) => {
++          const last = [...s.points].reverse().find((p) => p[1] !== null);
++          return (
++            <g key={s.name} className={s.cls}>
++              <defs>
++                <linearGradient id={`lc-${uid}-${si}`} x1="0" x2="0" y1="0" y2="1">
++                  <stop offset="0%" stopColor="currentColor" stopOpacity={series.length > 1 ? 0.16 : 0.28} />
++                  <stop offset="100%" stopColor="currentColor" stopOpacity={0} />
++                </linearGradient>
++                <filter id={`lg-${uid}-${si}`} x="-5%" y="-30%" width="110%" height="160%"><feGaussianBlur stdDeviation="3" /></filter>
++              </defs>
++              <path d={area(s.points)} fill={`url(#lc-${uid}-${si})`} />
++              <path d={path(s.points)} fill="none" stroke="currentColor" strokeWidth={3} strokeOpacity={0.35} filter={`url(#lg-${uid}-${si})`} />
++              <path d={path(s.points)} fill="none" stroke="currentColor" strokeWidth={2} strokeLinejoin="round" strokeLinecap="round" />
++              {last && idxNull(hover) && <circle cx={x(last[0])} cy={y(last[1]!)} r={3.5} className="fill-current" stroke="var(--pm-surface)" strokeWidth={2} />}
++            </g>
++          );
++        })}
+         {idx !== null && ref0[idx] && (
+           <g>
+             <line x1={x(ref0[idx][0])} x2={x(ref0[idx][0])} y1={PT} y2={height - PB} className="stroke-pm-muted" strokeDasharray="2 3" />
+@@ -99,3 +127,5 @@
+     </div>
+   );
+ }
++
++const idxNull = (h: number | null) => h === null;
+diff -ruN -x '*.gif' b28/frontend/src/components/premium/OverviewTabs.tsx b29/frontend/src/components/premium/OverviewTabs.tsx
+--- b28/frontend/src/components/premium/OverviewTabs.tsx	2026-11-30 05:31:23.060957270 +0000
++++ b29/frontend/src/components/premium/OverviewTabs.tsx	2026-11-30 06:10:38.361441395 +0000
+@@ -1,13 +1,14 @@
+ import { NavLink } from "react-router-dom";
+-import { Activity, Gauge } from "lucide-react";
++import { Activity, Gauge, LayoutGrid } from "lucide-react";
+ 
+-/** Heartbeat | Server Health switch on the Overview (all brokers). */
++/** Summary | Heartbeat | Server Health switch on the Overview (all brokers). */
+ export function OverviewTabs() {
+   const cls = ({ isActive }: { isActive: boolean }) =>
+     `flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[13px] font-semibold transition ${isActive ? "bg-pm-surface text-pm-text shadow-sm" : "text-pm-muted hover:text-pm-text"}`;
+   return (
+     <nav className="flex rounded-xl bg-pm-surface2 p-1" aria-label="Overview views">
+-      <NavLink to="/" end className={cls} data-testid="ov-tab-heartbeat"><Activity className="h-4 w-4" />Heartbeat</NavLink>
++      <NavLink to="/" end className={cls} data-testid="ov-tab-summary"><LayoutGrid className="h-4 w-4" />Summary</NavLink>
++      <NavLink to="/heartbeat" end className={cls} data-testid="ov-tab-heartbeat"><Activity className="h-4 w-4" />Heartbeat</NavLink>
+       <NavLink to="/servers" end className={cls} data-testid="ov-tab-servers"><Gauge className="h-4 w-4" />Server Health</NavLink>
+     </nav>
+   );
+diff -ruN -x '*.gif' b28/frontend/src/components/premium/StatTile.tsx b29/frontend/src/components/premium/StatTile.tsx
+--- b28/frontend/src/components/premium/StatTile.tsx	2026-11-30 05:31:23.060584606 +0000
++++ b29/frontend/src/components/premium/StatTile.tsx	2026-11-30 06:10:38.361386229 +0000
+@@ -17,10 +17,10 @@
+     <>
+       <div className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl sm:h-14 sm:w-14 [&>svg]:h-6 [&>svg]:w-6 sm:[&>svg]:h-7 sm:[&>svg]:w-7 ${t.ic}`}>{icon}</div>
+       <div className="min-w-0">
+-        <div className={`text-[24px] font-extrabold leading-none tabular-nums sm:text-[30px] ${t.val}`}>{value}</div>
++        <div className={`font-display text-[26px] font-[680] leading-none tabular-nums tracking-[-0.02em] sm:text-[32px] ${t.val}`}>{value}</div>
+         <div className="mt-1.5 text-[12.5px] font-medium leading-tight text-pm-muted sm:text-[13.5px]">{label}</div>
+       </div>
+-      <div className="pointer-events-none absolute -bottom-10 -right-10 h-28 w-28 rounded-full border border-pm-border opacity-60" />
++      <div className={`pointer-events-none absolute -bottom-12 -right-12 h-32 w-32 rounded-full opacity-[0.35] blur-2xl ${t.ic}`} />
+       {active && <span className={`absolute right-3 top-3 rounded-md px-1.5 py-0.5 text-[10.5px] font-bold uppercase tracking-wide ${t.ic}`}>Filtered</span>}
+     </>
+   );
+diff -ruN -x '*.gif' b28/frontend/src/contexts/AuthContext.tsx b29/frontend/src/contexts/AuthContext.tsx
+--- b28/frontend/src/contexts/AuthContext.tsx	2026-11-30 05:31:23.063981523 +0000
++++ b29/frontend/src/contexts/AuthContext.tsx	2026-11-30 06:10:38.361825665 +0000
+@@ -52,6 +52,7 @@
+   const logout = useCallback(async () => {
+     try { if (user) sessionStorage.setItem(SIGNED_OUT_KEY, user.username); } catch { /* storage unavailable */ }
+     try { await api.post("/auth/logout"); } catch { /* token may already be invalid */ }
++    try { sessionStorage.removeItem("ma.intro.shown"); } catch { /* ignore */ }
+     tokenStore.clear();
+     setUser(null);
+   }, [user]);
+diff -ruN -x '*.gif' b28/frontend/src/index.css b29/frontend/src/index.css
+--- b28/frontend/src/index.css	2026-11-30 05:31:23.064788483 +0000
++++ b29/frontend/src/index.css	2026-11-30 06:10:38.361937210 +0000
+@@ -5,7 +5,7 @@
+ @layer base {
+   html { font-feature-settings: "cv11", "ss01"; }
+   body { @apply text-[13.5px] leading-5; }
+-  h1 { @apply text-[20px] font-semibold tracking-tight text-ink-900; }
++  h1 { @apply font-display text-[20px] font-semibold tracking-tight text-ink-900; }
+   h2 { @apply text-[15px] font-semibold text-ink-900; }
+   h3 { @apply text-[13px] font-semibold text-ink-800; }
+   code, pre { @apply font-mono; }
+@@ -77,3 +77,74 @@
+ :root[data-theme="dark"] .pm-root { color-scheme: dark; }
+ .pm-card { @apply rounded-2xl border border-pm-border bg-pm-surface shadow-pm transition; }
+ .pm-card-hover { @apply hover:-translate-y-0.5 hover:border-pm-accent; }
++
++/* ---- Home: the deck. Light in light mode, navy (same as the emails) in dark mode. */
++:root, :root[data-theme="light"] {
++  --dk-text: #0b2a4a; --dk-muted: #5b708c; --dk-soft: #33506f; --dk-line: rgba(11, 42, 74, .10); --dk-lane: rgba(255, 255, 255, .72);
++  --dk-lane-open: #ffffff; --dk-ok: #0f8a57; --dk-bad: #d23a46; --dk-warn: #b26b00; --dk-track: #e2eaf4; --dk-pre: #f2bd5c; --dk-mkt: #3ccf8e;
++  --dk-now: #0b2a4a; --dk-grid: rgba(11, 42, 74, .045); --dk-chip: rgba(11, 42, 74, .06);
++  --dk-bg: radial-gradient(1100px 380px at 90% -20%, rgba(60, 207, 142, .16), transparent 60%),
++           radial-gradient(900px 420px at -10% 120%, rgba(47, 116, 255, .12), transparent 60%), linear-gradient(180deg, #ffffff 0%, #f2f7fc 100%);
++  --dk-shadow: 0 1px 0 rgba(255,255,255,.8) inset, 0 24px 50px -28px rgba(11, 42, 74, .35);
++  --dk-border: #dbe5f0;
++}
++:root[data-theme="dark"] {
++  --dk-text: #ffffff; --dk-muted: #8fa6c4; --dk-soft: #b8c9de; --dk-line: rgba(255, 255, 255, .09); --dk-lane: rgba(255, 255, 255, .03);
++  --dk-lane-open: rgba(255, 255, 255, .06); --dk-ok: #6fe3ad; --dk-bad: #ff8d94; --dk-warn: #ffd07a; --dk-track: rgba(255,255,255,.08); --dk-pre: #ffd07a; --dk-mkt: #3ccf8e;
++  --dk-now: #ffffff; --dk-grid: rgba(255, 255, 255, .045); --dk-chip: rgba(255, 255, 255, .07);
++  --dk-bg: radial-gradient(1200px 380px at 85% -10%, rgba(60, 207, 142, .16), transparent 60%),
++           radial-gradient(900px 420px at -10% 120%, rgba(47, 116, 255, .22), transparent 60%), linear-gradient(180deg, #0b2a4a 0%, #08203a 100%);
++  --dk-shadow: 0 30px 60px -30px rgba(0, 0, 0, .6);
++  --dk-border: rgba(255, 255, 255, .08);
++}
++.ma-deck { background: var(--dk-bg); box-shadow: var(--dk-shadow); border: 1px solid var(--dk-border); color: var(--dk-text); }
++.ma-deck::before {
++  content: ""; position: absolute; inset: 0; pointer-events: none;
++  background-image: linear-gradient(var(--dk-grid) 1px, transparent 1px), linear-gradient(90deg, var(--dk-grid) 1px, transparent 1px);
++  background-size: 32px 32px; mask-image: linear-gradient(180deg, #000 0%, transparent 70%);
++}
++.ma-dot { display: inline-block; height: 14px; width: 14px; border-radius: 999px; transition: transform .15s; flex: none; }
++.ma-dot:hover, .ma-dot:focus-visible { transform: scale(1.35); outline: none; }
++.ma-dot-up { background: #2fbf7f; box-shadow: 0 0 0 3px rgba(47, 191, 127, .16), 0 0 10px rgba(47, 191, 127, .5); }
++.ma-dot-down { background: #f0505b; box-shadow: 0 0 0 3px rgba(240, 80, 91, .2), 0 0 12px rgba(240, 80, 91, .65); }
++.ma-dot-unk { background: transparent; border: 2px solid var(--dk-muted); }
++.ma-meter { height: 6px; border-radius: 999px; background: var(--dk-track); overflow: hidden; }
++.ma-meter > i { display: block; height: 100%; border-radius: inherit; }
++.ma-sweep { left: -6rem; background: linear-gradient(90deg, transparent, rgba(60, 207, 142, .10), transparent); animation: ma-sweep 7s linear infinite; }
++@keyframes ma-sweep { to { left: 100%; } }
++.ma-blink { animation: ma-blink 2s ease-in-out infinite; }
++@keyframes ma-blink { 50% { opacity: .35; } }
++@media (prefers-reduced-motion: reduce) { .ma-sweep, .ma-blink { animation: none; } .ma-sweep { display: none; } }
++
++/* ---- Opening logo reveal (components/premium/Intro.tsx) */
++.ma-intro { position: fixed; inset: 0; z-index: 9999; display: grid; place-items: center; overflow: hidden; cursor: pointer;
++  background: radial-gradient(900px 500px at 50% 45%, #0f3a66 0%, #0b2a4a 45%, #061527 100%); transition: transform .7s cubic-bezier(.7,0,.2,1), opacity .7s; }
++.ma-intro-leave { transform: translateY(-100%); opacity: .6; }
++.ma-intro-grid { position: absolute; inset: 0; opacity: 0; animation: ma-in .9s .1s forwards;
++  background-image: linear-gradient(rgba(255,255,255,.05) 1px, transparent 1px), linear-gradient(90deg, rgba(255,255,255,.05) 1px, transparent 1px);
++  background-size: 40px 40px; mask-image: radial-gradient(closest-side, #000 30%, transparent 100%); }
++.ma-intro-trace { position: absolute; left: 0; right: 0; top: calc(50% - 160px); width: 100%; height: 200px; }
++.ma-intro-path { stroke-dasharray: 1400; stroke-dashoffset: 1400; animation: ma-draw 1.15s cubic-bezier(.6,.05,.2,1) forwards, ma-out .6s 1.5s forwards; }
++.ma-intro-center { position: relative; display: flex; flex-direction: column; align-items: center; margin-top: 40px; }
++.ma-intro-ring { position: absolute; top: 56px; left: 50%; width: 112px; height: 112px; margin: -56px 0 0 -56px; border-radius: 999px;
++  border: 2px solid rgba(60,207,142,.7); opacity: 0; animation: ma-ring 1.1s .85s ease-out forwards; }
++.ma-intro-mark { width: 112px; height: 112px; opacity: 0; transform: scale(.6) translateY(10px); filter: blur(10px) drop-shadow(0 0 24px rgba(60,207,142,.45));
++  animation: ma-mark .8s .8s cubic-bezier(.2,.9,.25,1.15) forwards; }
++.ma-intro-word { position: relative; overflow: hidden; margin-top: 22px; color: #fff; font-family: "Bricolage Grotesque Variable", Inter, system-ui, sans-serif;
++  font-size: clamp(30px, 6vw, 56px); line-height: 1.25; padding: .06em .2em; font-weight: 680; letter-spacing: .5em; opacity: 0; animation: ma-track 1s 1.2s cubic-bezier(.2,.8,.2,1) forwards; }
++.ma-intro-shine { position: absolute; inset: 0; transform: translateX(-120%);
++  background: linear-gradient(100deg, transparent 30%, rgba(255,255,255,.75) 50%, transparent 70%); mix-blend-mode: overlay; animation: ma-shine .9s 2s ease-in-out forwards; }
++.ma-intro-sub { margin-top: 10px; color: #9fc3ff; font-size: 15px; letter-spacing: .08em; opacity: 0; animation: ma-in .6s 1.75s forwards; }
++.ma-intro-skip { position: absolute; bottom: 28px; color: rgba(255,255,255,.4); font-size: 12px; opacity: 0; animation: ma-in .4s .6s forwards; }
++@keyframes ma-in { to { opacity: 1; } }
++@keyframes ma-out { to { opacity: .18; } }
++@keyframes ma-draw { to { stroke-dashoffset: 0; } }
++@keyframes ma-mark { to { opacity: 1; transform: none; filter: blur(0) drop-shadow(0 0 24px rgba(60,207,142,.35)); } }
++@keyframes ma-ring { 0% { opacity: .9; transform: scale(.7); } 100% { opacity: 0; transform: scale(2.4); } }
++@keyframes ma-track { 0% { opacity: 0; letter-spacing: .5em; filter: blur(6px); } 100% { opacity: 1; letter-spacing: .06em; filter: blur(0); } }
++@keyframes ma-shine { to { transform: translateX(120%); } }
++@media (prefers-reduced-motion: reduce) { .ma-intro { display: none; } }
++
++/* Dark mode: the accent is a light sky blue, so text placed ON it is dark navy (white would be unreadable). */
++:root[data-theme="dark"] .bg-pm-accent.text-white,
++:root[data-theme="dark"] .bg-pm-accent .text-white { color: #04172b; }
+diff -ruN -x '*.gif' b28/frontend/src/layouts/PremiumLayout.tsx b29/frontend/src/layouts/PremiumLayout.tsx
+--- b28/frontend/src/layouts/PremiumLayout.tsx	2026-11-30 05:31:23.061244958 +0000
++++ b29/frontend/src/layouts/PremiumLayout.tsx	2026-11-30 06:10:38.361498014 +0000
+@@ -1,7 +1,9 @@
+ import { useMemo, useState, type ReactNode } from "react";
+ import { NavLink, Outlet, useLocation, useOutletContext } from "react-router-dom";
+-import { Activity, BellRing, Building2, Cpu, Gauge, Layers, ServerCog, Users, UserSquare, Database, LayoutGrid, LogOut, Menu, Moon, RefreshCw, Settings, Sun, WifiOff, X } from "lucide-react";
++import { Activity, BellRing, Building2, Cpu, Gauge, Layers, ServerCog, Users, UserSquare, Database, LayoutGrid, LogOut, Menu, Moon, PanelLeftClose, PanelLeftOpen, RefreshCw, Settings, Sun, WifiOff, X } from "lucide-react";
++import { LogoMark } from "@/components/premium/Logo";
+ import { Logo } from "@/components/premium/Logo";
++import { Intro } from "@/components/premium/Intro";
+ import { useAuth } from "@/contexts/AuthContext";
+ import { useTheme } from "@/contexts/ThemeContext";
+ import { useLiveStream } from "@/live/useLiveStream";
+@@ -33,6 +35,8 @@
+   const { user, logout, can } = useAuth();
+   const { theme, toggle } = useTheme();
+   const [menuOpen, setMenuOpen] = useState(false);
++  const [slim, setSlimState] = useState(() => { try { return localStorage.getItem("pm.sidebar.slim") === "1"; } catch { return false; } });
++  const setSlim = (v: boolean) => { setSlimState(v); try { localStorage.setItem("pm.sidebar.slim", v ? "1" : "0"); } catch { /* per-browser only */ } };
+   const { snapshot, connection, error, lastMessageAt, lastCycleAt, retryAt, reconnect } = useLiveStream(!!user);
+   const tz = snapshot?.defaults.display_timezone || "Asia/Kolkata";
+ 
+@@ -64,13 +68,13 @@
+       <div className="px-5 pb-3 pt-1.5 text-[10.5px] font-bold uppercase tracking-[.18em] text-pm-muted">Heartbeat & Server Health</div>
+       <nav className="flex-1 overflow-y-auto px-3">
+         {(() => {
+-          const ovOpen = pathname === "/" || pathname === "/servers";
++          const ovOpen = pathname === "/" || pathname === "/heartbeat" || pathname === "/servers";
+           return (
+             <div>
+               <NavLink to="/" className={() => navCls({ isActive: ovOpen })} onClick={() => setMenuOpen(false)} data-testid="nav-overview"><LayoutGrid className="h-[18px] w-[18px]" />Overview</NavLink>
+               {ovOpen && (
+                 <div className="mb-1 ml-[22px] mt-0.5 space-y-0.5 border-l border-pm-border pl-2.5">
+-                  <NavLink to="/" end className={subCls} onClick={() => setMenuOpen(false)} data-testid="nav-overview-heartbeat"><Activity className="h-4 w-4" />Heartbeat</NavLink>
++                  <NavLink to="/heartbeat" end className={subCls} onClick={() => setMenuOpen(false)} data-testid="nav-overview-heartbeat"><Activity className="h-4 w-4" />Heartbeat</NavLink>
+                   <NavLink to="/servers" end className={subCls} onClick={() => setMenuOpen(false)} data-testid="nav-overview-servers"><Gauge className="h-4 w-4" />Server Health</NavLink>
+                 </div>
+               )}
+@@ -94,12 +98,13 @@
+               </NavLink>
+               {open && (
+                 <div className="mb-1 ml-[22px] mt-0.5 space-y-0.5 border-l border-pm-border pl-2.5">
+-                  <NavLink to={base} end className={subCls} onClick={() => setMenuOpen(false)} data-testid={`nav-${b.code}-heartbeat`}><Activity className="h-4 w-4" />Heartbeat</NavLink>
++                  <NavLink to={base} end className={subCls} onClick={() => setMenuOpen(false)} data-testid={`nav-${b.code}-overview`}><LayoutGrid className="h-4 w-4" />Overview</NavLink>
++                  <NavLink to={`${base}/heartbeat`} className={subCls} onClick={() => setMenuOpen(false)} data-testid={`nav-${b.code}-heartbeat`}><Activity className="h-4 w-4" />Heartbeat</NavLink>
+                   {health && <NavLink to={`${base}/servers`} className={subCls} onClick={() => setMenuOpen(false)} data-testid={`nav-${b.code}-servers`}>
+                     <Gauge className="h-4 w-4" /><span className="flex-1">Server Health</span>
+                     {!!b.servers && <span className="rounded-md bg-pm-surface2 px-1.5 text-[11px] font-bold text-pm-muted">{b.servers}</span>}
+                   </NavLink>}
+-                  <NavLink to={`${base}/clients`} className={subCls} onClick={() => setMenuOpen(false)} data-testid={`nav-${b.code}-clients`}><UserSquare className="h-4 w-4" />Clients</NavLink>
++                  <NavLink to={`${base}/clients`} className={subCls} onClick={() => setMenuOpen(false)} data-testid={`nav-${b.code}-clients`}><UserSquare className="h-4 w-4" />Logs</NavLink>
+                 </div>
+               )}
+             </div>
+@@ -148,9 +153,47 @@
+     </aside>
+   );
+ 
++  /** Minimised side panel: icons only, names on hover. */
++  const railCls = ({ isActive }: { isActive: boolean }) =>
++    `relative grid h-11 w-11 place-items-center rounded-xl transition ${isActive ? "bg-pm-accentbg text-pm-accent" : "text-pm-muted hover:bg-pm-surface2 hover:text-pm-text"}`;
++  const rail = (
++    <aside className="flex h-full w-[76px] flex-col items-center border-r border-pm-border bg-pm-side py-3" data-testid="sidebar-slim">
++      <div className="mb-2 grid h-12 w-12 place-items-center rounded-2xl bg-white ring-1 ring-black/5"><LogoMark size={34} /></div>
++      <button onClick={() => setSlim(false)} className="mb-2 grid h-9 w-9 place-items-center rounded-lg text-pm-muted hover:bg-pm-surface2 hover:text-pm-text" title="Expand the side panel" aria-label="Expand the side panel" data-testid="sidebar-expand"><PanelLeftOpen className="h-5 w-5" /></button>
++      <nav className="flex w-full flex-1 flex-col items-center gap-1 overflow-y-auto px-2" aria-label="Main">
++        <NavLink to="/" end className={() => railCls({ isActive: pathname === "/" || pathname === "/heartbeat" || pathname === "/servers" })} title="Overview" aria-label="Overview"><LayoutGrid className="h-[19px] w-[19px]" /></NavLink>
++        <div className="my-1.5 h-px w-8 bg-pm-border" />
++        {brokers.map((b) => {
++          const base = `/broker/${encodeURIComponent(b.code)}`;
++          return (
++            <NavLink key={b.id} to={base} className={() => railCls({ isActive: pathname === base || pathname.startsWith(base + "/") })}
++              title={`${b.name}${b.down ? ` — ${b.down} stopped` : ""}`} aria-label={b.name} data-testid={`rail-${b.code}`}>
++              <span className="text-[12.5px] font-bold">{b.name.split(/\s+/).map((w) => w[0]).join("").slice(0, 2).toUpperCase()}</span>
++              <span className={`absolute right-1.5 top-1.5 h-2 w-2 rounded-full ring-2 ring-pm-side ${b.down ? "bg-pm-bad" : b.up ? "bg-pm-ok" : "bg-pm-unk"}`} />
++            </NavLink>
++          );
++        })}
++        <div className="my-1.5 h-px w-8 bg-pm-border" />
++        <NavLink to="/versions" className={railCls} title="Application Versions" aria-label="Application Versions"><Layers className="h-[19px] w-[19px]" /></NavLink>
++        <NavLink to="/reports" className={railCls} title="Reports & Alerts" aria-label="Reports & Alerts"><BellRing className="h-[19px] w-[19px]" /></NavLink>
++        {can("settings.manage") && <NavLink to="/servers/setup" className={railCls} title="Server Health Setup" aria-label="Server Health Setup"><ServerCog className="h-[19px] w-[19px]" /></NavLink>}
++        {can("users.manage") && <NavLink to="/users" className={railCls} title="Users & Access" aria-label="Users & Access"><Users className="h-[19px] w-[19px]" /></NavLink>}
++        <NavLink to="/settings" className={railCls} title={can("settings.manage") ? "Settings" : "My Account"} aria-label="Settings"><Settings className="h-[19px] w-[19px]" /></NavLink>
++        <div className="my-1.5 h-px w-8 bg-pm-border" />
++        <span className="relative grid h-9 w-9 place-items-center text-pm-muted" title={`Elasticsearch: ${esStatus === "UP" ? "connected" : esStatus === "DOWN" ? "disconnected" : "checking"}`}>
++          <Database className="h-[18px] w-[18px]" /><span className={`absolute right-1 top-1 h-2 w-2 rounded-full ${esStatus === "UP" ? "bg-pm-ok" : esStatus === "DOWN" ? "bg-pm-bad" : "bg-pm-unk"}`} /></span>
++        <span className="relative grid h-9 w-9 place-items-center text-pm-muted" title={`Monitoring engine: ${live.worker === "RUNNING" ? "running" : "stopped"}`}>
++          <Cpu className="h-[18px] w-[18px]" /><span className={`absolute right-1 top-1 h-2 w-2 rounded-full ${live.worker === "RUNNING" ? "bg-pm-ok" : "bg-pm-bad"}`} /></span>
++      </nav>
++      <button onClick={toggle} className="mt-2 grid h-10 w-10 place-items-center rounded-xl text-pm-muted hover:bg-pm-surface2 hover:text-pm-text" title={theme === "dark" ? "Light mode" : "Dark mode"} aria-label="Toggle theme">
++        {theme === "dark" ? <Sun className="h-[18px] w-[18px]" /> : <Moon className="h-[18px] w-[18px]" />}</button>
++      <button onClick={() => void logout()} className="mt-1 grid h-10 w-10 place-items-center rounded-full bg-pm-accentbg text-[12px] font-bold text-pm-accent" title={`${user?.full_name || user?.username} — sign out`} aria-label="Sign out">{user?.username.slice(0, 2).toUpperCase()}</button>
++    </aside>
++  );
++
+   return (
+     <div className="pm-root flex min-h-screen bg-pm-bg text-pm-text">
+-      <div className="sticky top-0 hidden h-screen lg:block">{sidebar}</div>
++      <div className="sticky top-0 hidden h-screen lg:block">{slim ? rail : sidebar}</div>
+       {menuOpen && (
+         <div className="pm-root fixed inset-0 z-50 flex lg:hidden">
+           <div className="absolute inset-0 bg-black/40" onClick={() => setMenuOpen(false)} />
+@@ -160,6 +203,9 @@
+       <div className="min-w-0 flex-1">
+         <header className="sticky top-0 z-30 flex items-center gap-3 border-b border-pm-border bg-pm-bg/90 px-4 py-3 backdrop-blur sm:px-8">
+           <button className="rounded-lg p-1.5 text-pm-muted lg:hidden" onClick={() => setMenuOpen(true)} aria-label="Open menu"><Menu className="h-5 w-5" /></button>
++          <button className="hidden rounded-lg p-1.5 text-pm-muted hover:bg-pm-surface2 hover:text-pm-text lg:block" onClick={() => setSlim(!slim)} data-testid="sidebar-toggle"
++            aria-label={slim ? "Expand the side panel" : "Minimise the side panel"} title={slim ? "Expand the side panel" : "Minimise the side panel"}>
++            {slim ? <PanelLeftOpen className="h-5 w-5" /> : <PanelLeftClose className="h-5 w-5" />}</button>
+           <div className="ml-auto flex items-center gap-2 sm:gap-3">
+             <ConnectionPill connection={connection} retryAt={retryAt} />
+             <span className="hidden text-[12.5px] text-pm-muted md:inline" title="Time of the latest monitoring check received">
+@@ -191,6 +237,7 @@
+           <Banner tone="bad" theme={theme}><WifiOff className="mr-2 inline h-4 w-4" />Live updates interrupted ({error || "connection lost"}). {live.ready ? "Showing the last data received; " : ""}reconnecting automatically.</Banner>
+         )}
+         <main className="px-4 py-6 sm:px-8"><Outlet context={live} /></main>
++        <Intro />
+       </div>
+     </div>
+   );
+@@ -207,7 +254,7 @@
+   }
+   const secs = retryAt ? Math.max(0, Math.ceil((retryAt - now) / 1000)) : null;
+   return (
+-    <span className={`flex items-center gap-2 text-[12px] font-bold tracking-[.08em] ${connection === "reconnecting" ? "text-amber-500" : "text-pm-muted"}`}>
++    <span className={`flex items-center gap-2 text-[12px] font-bold tracking-[.08em] ${connection === "reconnecting" ? "text-amber-700 dark:text-amber-400" : "text-pm-muted"}`}>
+       <span className="h-2.5 w-2.5 rounded-full bg-current" />
+       {connection === "reconnecting" ? `RECONNECTING${secs !== null ? ` ${secs}s` : ""}` : "CONNECTING"}
+     </span>
+diff -ruN -x '*.gif' b28/frontend/src/main.tsx b29/frontend/src/main.tsx
+--- b28/frontend/src/main.tsx	2026-11-30 05:31:23.064843850 +0000
++++ b29/frontend/src/main.tsx	2026-11-30 06:10:38.361997726 +0000
+@@ -5,6 +5,7 @@
+ import { ToastProvider } from "@/contexts/ToastContext";
+ import { ThemeProvider } from "@/contexts/ThemeContext";
+ import { AppRoutes } from "@/routes/AppRoutes";
++import "@fontsource-variable/bricolage-grotesque/wght.css";
+ import "./index.css";
+ 
+ ReactDOM.createRoot(document.getElementById("root")!).render(
+diff -ruN -x '*.gif' b28/frontend/src/pages/BrokerDashboardPage.tsx b29/frontend/src/pages/BrokerDashboardPage.tsx
+--- b28/frontend/src/pages/BrokerDashboardPage.tsx	2026-11-30 05:31:23.063600087 +0000
++++ b29/frontend/src/pages/BrokerDashboardPage.tsx	2026-11-30 06:10:38.361760315 +0000
+@@ -43,7 +43,7 @@
+   return (
+     <div className="mx-auto max-w-[1400px]">
+       <div className="mb-6">
+-        <div className="mb-1 text-[12.5px] text-pm-muted"><Link to="/" className="hover:text-pm-accent">Overview</Link> / {b.name}</div>
++        <div className="mb-1 text-[12.5px] text-pm-muted"><Link to="/" className="hover:text-pm-accent">Overview</Link> / <Link to={`/broker/${encodeURIComponent(b.code)}`} className="hover:text-pm-accent">{b.name}</Link> / Heartbeat</div>
+         <div className="flex flex-wrap items-end justify-between gap-3">
+           <h1 className="text-[24px] font-extrabold tracking-tight text-pm-text sm:text-[26px]">{b.name} Monitoring <span className="font-medium text-pm-accent">/ Heartbeat Status</span></h1>
+           <BrokerTabs broker={b} />
+diff -ruN -x '*.gif' b28/frontend/src/pages/premium/AppHistoryPage.tsx b29/frontend/src/pages/premium/AppHistoryPage.tsx
+--- b28/frontend/src/pages/premium/AppHistoryPage.tsx	2026-11-30 05:31:23.062374148 +0000
++++ b29/frontend/src/pages/premium/AppHistoryPage.tsx	2026-11-30 06:10:38.361642916 +0000
+@@ -42,7 +42,7 @@
+ 
+   return (
+     <div className="mx-auto max-w-[1400px]">
+-      <Link to={`/broker/${code}`} className="mb-3 inline-flex items-center gap-1.5 text-[13px] font-medium text-pm-muted hover:text-pm-accent">
++      <Link to={`/broker/${code}/heartbeat`} className="mb-3 inline-flex items-center gap-1.5 text-[13px] font-medium text-pm-muted hover:text-pm-accent">
+         <ArrowLeft className="h-4 w-4" />{broker?.name || decodeURIComponent(code)} dashboard
+       </Link>
+       <div className="mb-6 flex flex-wrap items-end justify-between gap-4">
+diff -ruN -x '*.gif' b28/frontend/src/pages/premium/BrokerHomePage.tsx b29/frontend/src/pages/premium/BrokerHomePage.tsx
+--- b28/frontend/src/pages/premium/BrokerHomePage.tsx	1970-01-01 00:00:00.000000000 +0000
++++ b29/frontend/src/pages/premium/BrokerHomePage.tsx	2026-11-30 06:10:38.361603000 +0000
+@@ -0,0 +1,106 @@
++import { useMemo } from "react";
++import { Link, useParams } from "react-router-dom";
++import { Activity, ArrowRight, FileText, Gauge, Server } from "lucide-react";
++import { BrokerTabs } from "@/components/premium/BrokerTabs";
++import { useFetch } from "@/hooks/useApi";
++import { useLive } from "@/layouts/PremiumLayout";
++import { Elapsed, useNow } from "@/live/time";
++import { ActionNeeded, Meter, SessionStrip, clock, session, v, worst, type Alert, type Note, type SrvResp } from "@/pages/premium/HomePage";
++
++
++/** One broker's own overview: its heartbeat and its server health side by side, then the dedicated pages. */
++export default function BrokerHomePage() {
++  const { code = "" } = useParams();
++  const { brokers, apps, ready, tz, esStatus, worker } = useLive();
++  const now = useNow();
++  const b = brokers.find((x) => x.code === decodeURIComponent(code));
++  const srv = useFetch<SrvResp>(b ? `/brokers/${b.id}/server-health` : null, { range: "1h" }, 30_000);
++  const alerts = useFetch<{ items: Alert[] }>("/resource-alerts", {}, 30_000);
++  const notes = useFetch<{ items: Note[] }>("/notifications", b ? { broker: b.code } : {}, 60_000);
++  const mine = useMemo(() => (b ? apps.filter((a) => a.broker_id === b.id && a.status !== "DISABLED") : [])
++    .sort((x, y) => (x.status === "DOWN" ? 0 : 1) - (y.status === "DOWN" ? 0 : 1) || x.name.localeCompare(y.name)), [apps, b]);
++  if (!b) return !ready ? <div className="py-20 text-center text-pm-muted">Loading…</div> : <div className="pm-card mx-auto max-w-lg p-10 text-center text-pm-muted">Broker not found.</div>;
++  const down = mine.filter((a) => a.status === "DOWN");
++  const up = mine.filter((a) => a.status === "UP").length;
++  const servers = srv.data?.servers ?? [];
++  const sDown = servers.filter((s) => !s.up);
++  const hot = (alerts.data?.items ?? []).filter((a) => (a.broker_code ?? "").toUpperCase() === b.code.toUpperCase() && a.metric !== "status");
++  const { min, weekday } = clock(now, tz);
++  const sess = session(min, weekday);
++  const base = `/broker/${encodeURIComponent(b.code)}`;
++  const headline = down.length ? `${down.length} of ${mine.length} application${mine.length > 1 ? "s" : ""} stopped.`
++    : mine.length ? `All ${mine.length} applications are running.` : "No applications yet.";
++  return (
++    <div className="mx-auto max-w-[1400px]" data-testid="broker-home">
++      <div className="mb-5 flex flex-wrap items-end justify-between gap-3">
++        <div className="text-[12.5px] text-pm-muted"><Link to="/" className="hover:text-pm-accent">Overview</Link> / {b.name}</div>
++        <BrokerTabs broker={b} />
++      </div>
++      <section className="ma-deck relative overflow-hidden rounded-[28px] px-5 pb-6 pt-6 sm:px-9 sm:pb-8 sm:pt-8" data-testid="deck">
++        <div className="relative flex flex-wrap items-center justify-between gap-x-6 gap-y-2 text-[13.5px]" style={{ color: v("muted") }}>
++          <span className="font-display text-[22px] font-[650] tracking-[-0.01em]" style={{ color: v("text") }}>{b.name}</span>
++          <span className="inline-flex items-center gap-2 font-semibold" style={{ color: sess.tone === "open" ? v("ok") : sess.tone === "pre" ? v("warn") : v("muted") }}>
++            <span className={`h-2 w-2 rounded-full ${sess.tone === "open" ? "ma-blink" : ""}`} style={{ background: "currentColor" }} />{sess.label}</span>
++        </div>
++        <h1 className="relative mt-4 max-w-[24ch] font-display text-[32px] font-[650] leading-[1.05] tracking-[-0.02em] sm:text-[46px]" style={{ color: v("text") }} data-testid="headline">{headline}</h1>
++        <p className="relative mt-3 text-[15px]" style={{ color: v("soft") }}>
++          {up} running, {down.length} stopped. {servers.length ? `${servers.length - sDown.length} of ${servers.length} server${servers.length > 1 ? "s" : ""} up${hot.length ? `, ${hot.length} reading${hot.length > 1 ? "s" : ""} above the alert line` : ", all within limits"}.` : "No servers linked to this broker yet."}
++        </p>
++        <SessionStrip min={min} weekend={weekday === 0 || weekday === 6} />
++
++        <div className="relative mt-8 grid grid-cols-1 gap-4 lg:grid-cols-2">
++          {/* Heartbeat */}
++          <Link to={`${base}/heartbeat`} className="group rounded-[20px] p-5 transition hover:-translate-y-0.5" style={{ border: `1px solid ${v("line")}`, background: v("lane-open") }} data-testid="card-heartbeat">
++            <div className="flex items-center justify-between gap-3">
++              <span className="inline-flex items-center gap-2 font-display text-[20px] font-[650]" style={{ color: v("text") }}><Activity className="h-5 w-5" />Heartbeat</span>
++              <span className="inline-flex items-center gap-1 text-[13px] font-semibold" style={{ color: v("muted") }}>Open <ArrowRight className="h-4 w-4 transition group-hover:translate-x-0.5" /></span>
++            </div>
++            <div className="mt-3 flex flex-wrap gap-[7px]">{mine.map((a) => <i key={a.id} title={a.name} className={`ma-dot ${a.status === "UP" ? "ma-dot-up" : a.status === "DOWN" ? "ma-dot-down" : "ma-dot-unk"}`} />)}</div>
++            <ul className="mt-4 grid gap-1.5">
++              {mine.slice(0, 7).map((a) => (
++                <li key={a.id} className="flex items-center gap-3 text-[13px]">
++                  <i className={`ma-dot !h-2.5 !w-2.5 ${a.status === "UP" ? "ma-dot-up" : a.status === "DOWN" ? "ma-dot-down" : "ma-dot-unk"}`} />
++                  <span className="min-w-0 flex-1 truncate font-semibold" style={{ color: v("text") }}>{a.name}</span>
++                  <span className="shrink-0 text-[12px]" style={{ color: a.status === "DOWN" ? v("bad") : v("muted") }}>
++                    {a.status === "DOWN" ? <>stopped <Elapsed since={a.last_status_change_at} /></> : a.status === "UP" ? <>beat <Elapsed since={a.last_heartbeat_at} /></> : "not reporting yet"}</span>
++                </li>
++              ))}
++              {mine.length > 7 && <li className="text-[12.5px]" style={{ color: v("muted") }}>and {mine.length - 7} more</li>}
++            </ul>
++          </Link>
++          {/* Server health */}
++          <Link to={`${base}/servers`} className="group rounded-[20px] p-5 transition hover:-translate-y-0.5" style={{ border: `1px solid ${v("line")}`, background: v("lane-open") }} data-testid="card-servers">
++            <div className="flex items-center justify-between gap-3">
++              <span className="inline-flex items-center gap-2 font-display text-[20px] font-[650]" style={{ color: v("text") }}><Gauge className="h-5 w-5" />Server Health</span>
++              <span className="inline-flex items-center gap-1 text-[13px] font-semibold" style={{ color: v("muted") }}>Open <ArrowRight className="h-4 w-4 transition group-hover:translate-x-0.5" /></span>
++            </div>
++            {!servers.length ? <p className="mt-4 text-[13.5px]" style={{ color: v("muted") }}>{srv.data ? "No servers are linked to this broker. An administrator links them in Server Health Setup." : "Reading Prometheus…"}</p> : (
++              <>
++                <div className="mt-3 flex gap-3">
++                  <Meter label="CPU (busiest)" p={worst(servers.map((s) => s.cpu_pct))} />
++                  <Meter label="RAM (busiest)" p={worst(servers.map((s) => s.memory?.used_pct))} />
++                  <Meter label="Disk (fullest)" p={worst(servers.flatMap((s) => s.disks.map((d) => d.used_pct)))} />
++                </div>
++                <ul className="mt-4 grid gap-3">
++                  {servers.map((s) => (
++                    <li key={s.id} className="rounded-xl px-3 py-2.5" style={{ border: `1px solid ${v("line")}` }}>
++                      <div className="mb-1.5 flex items-center justify-between gap-2 text-[13.5px]">
++                        <span className="inline-flex min-w-0 items-center gap-1.5 truncate font-semibold" style={{ color: v("text") }}><Server className="h-4 w-4 opacity-70" />{s.name}</span>
++                        <span className="text-[12px] font-bold" style={{ color: s.up ? v("ok") : v("bad") }}>{s.up ? "Up" : "Not reporting"}</span>
++                      </div>
++                      <div className="flex flex-wrap gap-3"><Meter label="CPU" p={s.cpu_pct} /><Meter label="RAM" p={s.memory?.used_pct} />{s.disks.map((d) => <Meter key={d.name} label={`Disk ${d.name}`} p={d.used_pct} />)}</div>
++                    </li>
++                  ))}
++                </ul>
++              </>
++            )}
++          </Link>
++        </div>
++        <Link to={`${base}/clients`} className="relative mt-4 flex items-center justify-between gap-3 rounded-[16px] px-5 py-3.5 text-[14px] font-semibold" style={{ border: `1px solid ${v("line")}`, color: v("text") }} data-testid="card-logs">
++          <span className="inline-flex items-center gap-2"><FileText className="h-5 w-5" />Logs — by client code and general logs</span><ArrowRight className="h-4 w-4" /></Link>
++      </section>
++      <ActionNeeded tz={tz} esDown={esStatus === "DOWN"} workerOff={worker !== "RUNNING"} brokers={[b]} down={down}
++        srvDown={servers.filter((s) => !s.up)} hot={hot} notes={(notes.data?.items ?? []).filter((n) => n.kind !== "REPORT" && n.kind !== "TEST").slice(0, 4)} />
++    </div>
++  );
++}
+diff -ruN -x '*.gif' b28/frontend/src/pages/premium/ClientsPage.tsx b29/frontend/src/pages/premium/ClientsPage.tsx
+--- b28/frontend/src/pages/premium/ClientsPage.tsx	2026-11-30 05:31:23.062253394 +0000
++++ b29/frontend/src/pages/premium/ClientsPage.tsx	2026-11-30 06:10:38.361628254 +0000
+@@ -1,6 +1,6 @@
+ import { useMemo, useState } from "react";
+ import { Link, useParams, useSearchParams } from "react-router-dom";
+-import { ArrowLeft, Loader2, Search, Users } from "lucide-react";
++import { AlertTriangle, ArrowLeft, FileText, HeartPulse, Loader2, Search, Users } from "lucide-react";
+ import { BrokerTabs } from "@/components/premium/BrokerTabs";
+ import { StatTile } from "@/components/premium/StatTile";
+ import { useFetch } from "@/hooks/useApi";
+@@ -18,18 +18,29 @@
+   const { brokers, ready } = useLive();
+   const [params, setParams] = useSearchParams();
+   const selected = params.get("c");
++  const view = params.get("v") === "general" ? "general" : "clients";
+   const b = brokers.find((x) => x.code === decodeURIComponent(code));
+   if (!b) return !ready ? <div className="py-20 text-center text-pm-muted">Loading…</div> : <div className="pm-card mx-auto max-w-lg p-10 text-center text-pm-muted">Broker not found.</div>;
+   return (
+     <div className="mx-auto max-w-[1400px]">
+       <div className="mb-6">
+-        <div className="mb-1 text-[12.5px] text-pm-muted"><Link to="/" className="hover:text-pm-accent">Overview</Link> / <Link to={`/broker/${encodeURIComponent(b.code)}`} className="hover:text-pm-accent">{b.name}</Link> / Clients</div>
++        <div className="mb-1 text-[12.5px] text-pm-muted"><Link to="/" className="hover:text-pm-accent">Overview</Link> / <Link to={`/broker/${encodeURIComponent(b.code)}`} className="hover:text-pm-accent">{b.name}</Link> / Logs</div>
+         <div className="flex flex-wrap items-end justify-between gap-3">
+-          <h1 className="text-[24px] font-extrabold tracking-tight text-pm-text sm:text-[26px]">{b.name} <span className="font-medium text-pm-accent">/ Clients</span></h1>
++          <h1 className="text-[24px] font-extrabold tracking-tight text-pm-text sm:text-[26px]">{b.name} <span className="font-medium text-pm-accent">/ Logs</span></h1>
+           <BrokerTabs broker={b} />
+         </div>
+       </div>
+-      {selected ? <ClientLogs brokerId={b.id} code={selected} onBack={() => setParams({})} />
++      <div className="mb-5 flex flex-wrap items-center gap-3">
++        <div className="flex rounded-xl bg-pm-surface2 p-1" role="tablist" aria-label="Log view">
++          {([["clients", "By client", <Users key="u" className="h-4 w-4" />], ["general", "General logs", <FileText key="f" className="h-4 w-4" />]] as const).map(([k, l, icon]) => (
++            <button key={k} role="tab" aria-selected={view === k} data-testid={`logs-tab-${k}`} onClick={() => setParams(k === "general" ? { v: "general" } : {})}
++              className={`flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-[13px] font-semibold transition ${view === k ? "bg-pm-surface text-pm-text shadow-sm" : "text-pm-muted hover:text-pm-text"}`}>{icon}{l}</button>
++          ))}
++        </div>
++        <p className="text-[12.5px] text-pm-muted">{view === "general" ? "Lines that belong to no client: start-ups, connections, errors, order-book and system messages." : "Lines with a client code (e.g. A124468), grouped per client."}</p>
++      </div>
++      {view === "general" ? <GeneralLogs brokerId={b.id} />
++        : selected ? <ClientLogs brokerId={b.id} code={selected} onBack={() => setParams({})} />
+         : <ClientList brokerId={b.id} onOpen={(c) => setParams({ c })} />}
+     </div>
+   );
+@@ -124,8 +135,68 @@
+   );
+ }
+ 
+-function highlight(text: string, code: string) {
+-  const i = text.indexOf(code);
++interface General { keyword: string; days: number; applications: { name: string; lines: number }[];
++  lines: { time: string | null; application: string | null; message: string | null }[] }
++const ERR = /(error|exception|failed|failure|fatal|timeout)/i;
++
++/** The broker's log lines without a client code. */
++function GeneralLogs({ brokerId }: { brokerId: number }) {
++  const { tz } = useLive();
++  const [days, setDays] = useState(1);
++  const [app, setApp] = useState<string | null>(null);
++  const [text, setText] = useState("");
++  const [q, setQ] = useState("");
++  const [errors, setErrors] = useState(false);
++  const [beats, setBeats] = useState(false);
++  const { data, error, loading } = useFetch<General>(`/brokers/${brokerId}/general-logs`,
++    { days, app: app || undefined, q: q || undefined, errors: errors || undefined, heartbeats: beats || undefined }, 30_000);
++  const chip = (on: boolean) => `inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12.5px] font-semibold ${on ? "bg-pm-accent text-white" : "bg-pm-surface2 text-pm-muted hover:text-pm-text"}`;
++  return (
++    <section className="pm-card p-4 sm:p-6" data-testid="general-logs">
++      <div className="mb-4 flex flex-wrap items-center gap-3">
++        <form className="relative min-w-[240px] flex-1" onSubmit={(e) => { e.preventDefault(); setQ(text.trim()); }}>
++          <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-pm-muted" />
++          <input className={`${pmInput} pl-9`} placeholder="Search the text, e.g. gateway or order book (Enter)" value={text} onChange={(e) => setText(e.target.value)} aria-label="Search general logs" data-testid="general-search" />
++        </form>
++        <div className="flex rounded-xl bg-pm-surface2 p-1" role="group" aria-label="Period">
++          {[1, 7, 30].map((d) => (
++            <button key={d} onClick={() => setDays(d)} aria-pressed={days === d}
++              className={`rounded-lg px-3 py-1.5 text-[12.5px] font-semibold ${days === d ? "bg-pm-accent text-white" : "text-pm-muted hover:text-pm-text"}`}>{d === 1 ? "24 hours" : `${d} days`}</button>
++          ))}
++        </div>
++      </div>
++      <div className="mb-4 flex flex-wrap gap-2" data-testid="general-filters">
++        <button className={chip(errors)} aria-pressed={errors} onClick={() => setErrors(!errors)} data-testid="general-errors"><AlertTriangle className="h-3.5 w-3.5" />Errors only</button>
++        <button className={chip(beats)} aria-pressed={beats} onClick={() => setBeats(!beats)}><HeartPulse className="h-3.5 w-3.5" />Show heartbeat lines</button>
++        <span className="mx-1 hidden w-px bg-pm-border sm:block" />
++        <button onClick={() => setApp(null)} className={chip(!app)}>All applications</button>
++        {(data?.applications ?? []).map((a) => (
++          <button key={a.name} onClick={() => setApp(a.name)} className={chip(app === a.name)}>{a.name} <span className="opacity-70">{a.lines}</span></button>
++        ))}
++      </div>
++      {error ? <p className="text-pm-bad">{error}</p> : !data ? <div className="flex items-center gap-2 py-10 text-pm-muted"><Loader2 className="h-5 w-5 animate-spin" />Reading Elasticsearch…</div> : !data.lines.length ? (
++        <p className="py-8 text-center text-[13.5px] text-pm-muted">No general log lines{q ? ` containing “${q}”` : ""}{errors ? " with an error" : ""} in this period.</p>
++      ) : (
++        <ul className={`divide-y divide-pm-border rounded-xl border border-pm-border ${loading ? "opacity-60" : ""}`}>
++          {data.lines.map((l, i) => {
++            const bad = ERR.test(l.message || "");
++            return (
++              <li key={i} className={`flex flex-col gap-1 px-3 py-2.5 sm:flex-row sm:gap-4 ${bad ? "bg-pm-badbg/60" : ""}`}>
++                <span className="shrink-0 font-mono text-[12px] tabular-nums text-pm-muted sm:w-[170px]">{fmtStamp(l.time, tz)}</span>
++                <span className="w-fit shrink-0 rounded-md bg-pm-surface2 px-2 py-0.5 text-[11.5px] font-bold text-pm-text sm:w-[170px] sm:truncate">{l.application || "—"}</span>
++                <span className={`min-w-0 break-words font-mono text-[12.5px] ${bad ? "text-pm-bad" : "text-pm-text"}`}>{q ? highlight(l.message || "", q, true) : l.message}</span>
++              </li>
++            );
++          })}
++        </ul>
++      )}
++      <p className="mt-3 text-[12px] text-pm-muted">Read directly from Elasticsearch: this broker's lines without “{data?.keyword ?? "clientcode"}”{beats ? "" : ", heartbeat lines left out"} (latest 300). Lines with an error word are marked red.</p>
++    </section>
++  );
++}
++
++function highlight(text: string, code: string, anyCase = false) {
++  const i = anyCase ? text.toLowerCase().indexOf(code.toLowerCase()) : text.indexOf(code);
+   if (i < 0) return text;
+   return <>{text.slice(0, i)}<mark className="rounded bg-pm-accentbg px-0.5 text-pm-accent">{code}</mark>{text.slice(i + code.length)}</>;
+ }
+diff -ruN -x '*.gif' b28/frontend/src/pages/premium/HomePage.tsx b29/frontend/src/pages/premium/HomePage.tsx
+--- b28/frontend/src/pages/premium/HomePage.tsx	1970-01-01 00:00:00.000000000 +0000
++++ b29/frontend/src/pages/premium/HomePage.tsx	2026-11-30 06:10:38.361563151 +0000
+@@ -0,0 +1,340 @@
++import { useMemo, useState } from "react";
++import { Link } from "react-router-dom";
++import { AlertTriangle, ChevronDown, Database, Gauge, HeartPulse, Mail, Maximize2, Minimize2, Server, ServerOff } from "lucide-react";
++import { useFetch } from "@/hooks/useApi";
++import { useLive } from "@/layouts/PremiumLayout";
++import { Elapsed, fmtStamp, useNow } from "@/live/time";
++import type { LiveApp, LiveBroker } from "@/live/types";
++
++/* ------------------------------------------------------------------ data */
++export interface Disk { name: string; used_pct: number | null }
++export interface Srv { id: string; name: string; host_name?: string | null; up: boolean; broker_code: string | null; cpu_pct: number | null;
++  memory?: { used_pct: number | null }; swap?: { used_pct: number | null }; disks: Disk[] }
++export interface SrvResp { servers: Srv[]; unlinked: number }
++export interface Alert { server: string; broker_code: string | null; metric: string; item: string | null; value: number | null; level: string; since: string }
++export interface Note { id: number; kind: string; severity: string | null; subject: string; status: string; created_at: string }
++
++const WORDS = ["No", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine", "Ten", "Eleven", "Twelve"];
++const word = (n: number) => WORDS[n] ?? String(n);
++const METRIC: Record<string, string> = { cpu: "CPU", memory: "Memory", pagefile: "Page file", cache: "Cache", disk: "Drive", status: "Server" };
++export const v = (name: string) => `var(--dk-${name})`;
++const OPEN_KEY = "pm.home.open";
++
++export function clock(now: number, tz: string) {
++  const parts = new Intl.DateTimeFormat("en-GB", { timeZone: tz, hour: "2-digit", minute: "2-digit", weekday: "short", hour12: false })
++    .formatToParts(new Date(now));
++  const get = (t: string) => parts.find((p) => p.type === t)?.value ?? "";
++  return { min: Number(get("hour")) * 60 + Number(get("minute")), weekday: ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].indexOf(get("weekday")) };
++}
++const hm = (m: number) => { const h = Math.floor(m / 60), mm = m % 60; return `${((h + 11) % 12) + 1}:${String(mm).padStart(2, "0")} ${h < 12 ? "AM" : "PM"}`; };
++export const OPEN = 9 * 60 + 15, CLOSE = 15 * 60 + 30, PRE = 9 * 60, START = 8 * 60, END = 18 * 60;
++export function session(min: number, weekday: number) {
++  if (weekday === 0 || weekday === 6) return { label: "Weekend — the market is closed", tone: "rest" as const };
++  if (min < PRE) return { label: `Before market — pre-open at ${hm(PRE)}, opens ${hm(OPEN)}`, tone: "pre" as const };
++  if (min < OPEN) return { label: `Pre-open — the market opens at ${hm(OPEN)}`, tone: "pre" as const };
++  if (min < CLOSE) { const left = CLOSE - min; return { label: `Market open — closes in ${Math.floor(left / 60)} h ${left % 60} min`, tone: "open" as const }; }
++  return { label: "After market — closed for the day", tone: "rest" as const };
++}
++export const worst = (xs: (number | null | undefined)[]) => { const a = xs.filter((x): x is number => typeof x === "number"); return a.length ? Math.max(...a) : null; };
++const level = (p: number | null) => (p === null ? "muted" : p >= 90 ? "bad" : p >= 75 ? "warn" : "ok");
++const pct = (p: number | null | undefined) => (p === null || p === undefined ? "—" : `${p.toFixed(0)}%`);
++
++function loadOpen(): string[] { try { return JSON.parse(localStorage.getItem(OPEN_KEY) || "[]"); } catch { return []; } }
++function saveOpen(x: string[]) { try { localStorage.setItem(OPEN_KEY, JSON.stringify(x)); } catch { /* per-browser convenience only */ } }
++
++/* ------------------------------------------------------------------ page */
++export default function HomePage() {
++  const { ready, apps, brokers, tz, esStatus, worker } = useLive();
++  const now = useNow();
++  const srv = useFetch<SrvResp>("/server-health", { range: "1h" }, 30_000);
++  const alerts = useFetch<{ items: Alert[] }>("/resource-alerts", {}, 30_000);
++  const notes = useFetch<{ items: Note[] }>("/notifications", {}, 60_000);
++  const [open, setOpen] = useState<string[]>(loadOpen);
++  const setOpenSaved = (x: string[]) => { setOpen(x); saveOpen(x); };
++
++  const stats = useMemo(() => {
++    const live = apps.filter((a) => a.status !== "DISABLED");
++    return { total: live.length, up: live.filter((a) => a.status === "UP").length,
++      down: live.filter((a) => a.status === "DOWN").sort((a, b) => (a.last_status_change_at ?? "").localeCompare(b.last_status_change_at ?? "")),
++      unknown: live.filter((a) => a.status === "UNKNOWN").length };
++  }, [apps]);
++  const servers = srv.data?.servers ?? [];
++  const srvDown = servers.filter((s) => !s.up);
++  const hot = (alerts.data?.items ?? []).filter((a) => a.metric !== "status");
++  const { min, weekday } = clock(now, tz);
++  const sess = session(min, weekday);
++  const date = new Intl.DateTimeFormat("en-IN", { timeZone: tz, weekday: "long", day: "numeric", month: "long" }).format(new Date(now));
++  if (!ready) return <div className="py-24 text-center text-pm-muted">Connecting to the live feed…</div>;
++
++  const headline = stats.down.length
++    ? `${word(stats.down.length)} application${stats.down.length > 1 ? "s are" : " is"} stopped.`
++    : stats.total ? `All ${stats.total} applications are running.` : "Waiting for the first heartbeats.";
++  const serverLine = servers.length
++    ? `${servers.length - srvDown.length} of ${servers.length} servers reporting${hot.length ? `, ${hot.length} reading${hot.length > 1 ? "s" : ""} above the alert line` : ", all within limits"}.`
++    : "No servers linked yet.";
++  const allOpen = brokers.length > 0 && brokers.every((b) => open.includes(b.code));
++
++  return (
++    <div className="mx-auto max-w-[1400px]" data-testid="home">
++      <section className="ma-deck relative overflow-hidden rounded-[28px] px-5 pb-6 pt-6 sm:px-9 sm:pb-8 sm:pt-8" data-testid="deck">
++        <div className="relative flex flex-wrap items-center justify-between gap-x-6 gap-y-2 text-[13.5px]" style={{ color: v("muted") }}>
++          <span>{date}</span>
++          <span className="inline-flex items-center gap-2 font-semibold" data-testid="session"
++            style={{ color: sess.tone === "open" ? v("ok") : sess.tone === "pre" ? v("warn") : v("muted") }}>
++            <span className={`h-2 w-2 rounded-full ${sess.tone === "open" ? "ma-blink" : ""}`} style={{ background: "currentColor" }} />{sess.label}
++          </span>
++        </div>
++        <h1 className="relative mt-5 max-w-[22ch] font-display text-[34px] font-[650] leading-[1.04] tracking-[-0.02em] sm:text-[52px]" style={{ color: v("text") }} data-testid="headline">{headline}</h1>
++        <p className="relative mt-3 max-w-[70ch] text-[15px] leading-relaxed" style={{ color: v("soft") }}>
++          {stats.up} of {stats.total} running across {brokers.length} broker{brokers.length === 1 ? "" : "s"}{stats.unknown ? `, ${stats.unknown} not reporting yet` : ""}. {serverLine}
++        </p>
++        <SessionStrip min={min} weekend={weekday === 0 || weekday === 6} />
++
++        <div className="relative mt-8 flex flex-wrap items-end justify-between gap-3">
++          <h2 className="font-display text-[22px] font-[650] tracking-[-0.01em]" style={{ color: v("text") }}>Brokers</h2>
++          <button type="button" onClick={() => setOpenSaved(allOpen ? [] : brokers.map((b) => b.code))} data-testid="toggle-all"
++            className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[13px] font-semibold" style={{ background: v("chip"), color: v("text") }}>
++            {allOpen ? <><Minimize2 className="h-4 w-4" />Minimise all</> : <><Maximize2 className="h-4 w-4" />Expand all</>}</button>
++        </div>
++        <div className="relative mt-3 overflow-hidden rounded-[20px]" style={{ border: `1px solid ${v("line")}` }} data-testid="pulse-field">
++          <div className="ma-sweep pointer-events-none absolute inset-y-0 z-0 w-24" aria-hidden />
++          <ul className="relative">
++            {brokers.map((b) => (
++              <Lane key={b.id} b={b} apps={apps} servers={servers} alerts={alerts.data?.items ?? []}
++                open={open.includes(b.code)} onToggle={() => setOpenSaved(open.includes(b.code) ? open.filter((x) => x !== b.code) : [...open, b.code])} />
++            ))}
++          </ul>
++          {(srv.data?.unlinked ?? 0) > 0 && (
++            <Link to="/servers/setup" className="relative flex items-center gap-2 px-5 py-3 text-[13px] font-semibold hover:underline" style={{ borderTop: `1px solid ${v("line")}`, color: v("warn") }}>
++              <Server className="h-4 w-4" />{srv.data!.unlinked} server{srv.data!.unlinked > 1 ? "s are" : " is"} not linked to a broker — link them in Server Health Setup</Link>
++          )}
++          <div className="relative flex flex-wrap gap-x-5 gap-y-1 px-5 py-3 text-[12px]" style={{ borderTop: `1px solid ${v("line")}`, color: v("muted") }}>
++            <span className="inline-flex items-center gap-2"><i className="ma-dot ma-dot-up !h-2.5 !w-2.5" />Running</span>
++            <span className="inline-flex items-center gap-2"><i className="ma-dot ma-dot-down !h-2.5 !w-2.5" />Stopped</span>
++            <span className="inline-flex items-center gap-2"><i className="ma-dot ma-dot-unk !h-2.5 !w-2.5" />Not reporting yet</span>
++            <span>Server figures come from Prometheus; each bar shows the busiest server of that broker. Open a broker to see every server.</span>
++          </div>
++        </div>
++      </section>
++
++      <ActionNeeded tz={tz} esDown={esStatus === "DOWN"} workerOff={worker !== "RUNNING"} brokers={brokers} down={stats.down}
++        srvDown={srvDown} hot={hot} notes={(notes.data?.items ?? []).filter((n) => n.kind !== "REPORT" && n.kind !== "TEST").slice(0, 4)} />
++    </div>
++  );
++}
++
++/* ------------------------------------------------------------ deck parts */
++export function SessionStrip({ min, weekend }: { min: number; weekend: boolean }) {
++  const pos = (m: number) => `${((Math.min(Math.max(m, START), END) - START) / (END - START)) * 100}%`;
++  const ticks = [8, 10, 12, 14, 16, 18];
++  return (
++    <div className="relative mt-7" aria-label="Trading day, 8 AM to 6 PM" data-testid="session-strip">
++      <div className="relative h-9">
++        <div className="absolute inset-x-0 top-3 h-3 rounded-full" style={{ background: v("track") }} />
++        {!weekend && <>
++          <div className="absolute top-3 h-3 rounded-l-full opacity-80" style={{ left: pos(PRE), width: `calc(${pos(OPEN)} - ${pos(PRE)})`, background: v("pre") }} title="Pre-open 9:00–9:15 AM" />
++          <div className="absolute top-3 h-3 opacity-80" style={{ left: pos(OPEN), width: `calc(${pos(CLOSE)} - ${pos(OPEN)})`, background: v("mkt") }} title="Market 9:15 AM – 3:30 PM" />
++        </>}
++        {[8 * 60 + 30, 17 * 60 + 30].map((m) => (
++          <span key={m} className="absolute top-1 -ml-[7px] h-[14px] w-[14px] rounded-full border-2 bg-[#5b8cff]" style={{ left: pos(m), borderColor: v("track") }} title={`Server Health report at ${hm(m)}`} />
++        ))}
++        {min >= START && min <= END && (
++          <span className="absolute -top-0.5 bottom-0 w-[2px] rounded" style={{ left: pos(min), background: v("now") }} data-testid="now-marker">
++            <span className="absolute -top-5 left-1/2 -translate-x-1/2 whitespace-nowrap text-[11.5px] font-semibold">now</span>
++          </span>
++        )}
++      </div>
++      <div className="relative mt-1 h-4 text-[11.5px]" style={{ color: v("muted") }}>
++        {ticks.map((h, i) => <span key={h} className={`absolute whitespace-nowrap ${i === 0 ? "" : i === ticks.length - 1 ? "-translate-x-full" : "-translate-x-1/2"}`} style={{ left: pos(h * 60) }}>{h <= 12 ? `${h} ${h === 12 ? "PM" : "AM"}` : `${h - 12} PM`}</span>)}
++      </div>
++      <div className="mt-2 flex flex-wrap gap-x-5 gap-y-1 text-[12px]" style={{ color: v("muted") }}>
++        <span className="inline-flex items-center gap-1.5"><i className="h-2 w-4 rounded-full" style={{ background: v("pre") }} />Pre-open</span>
++        <span className="inline-flex items-center gap-1.5"><i className="h-2 w-4 rounded-full" style={{ background: v("mkt") }} />Market 9:15 AM – 3:30 PM</span>
++        <span className="inline-flex items-center gap-1.5"><i className="h-2.5 w-2.5 rounded-full bg-[#5b8cff]" />Report emails 8:30 AM and 5:30 PM</span>
++      </div>
++    </div>
++  );
++}
++
++export function Meter({ label, p }: { label: string; p: number | null | undefined }) {
++  const lv = level(p ?? null);
++  return (
++    <span className="grid min-w-[92px] flex-1 gap-1">
++      <span className="flex items-baseline justify-between gap-2 text-[12px]" style={{ color: v("muted") }}>{label}
++        <b className="text-[13px]" style={{ color: v(lv) }}>{pct(p)}</b></span>
++      <span className="ma-meter"><i style={{ width: `${Math.min(100, p ?? 0)}%`, background: v(lv) }} /></span>
++    </span>
++  );
++}
++
++/** One broker: a summary row (minimised by default) that opens to its applications and servers. */
++function Lane({ b, apps, servers, alerts, open, onToggle }: { b: LiveBroker; apps: LiveApp[]; servers: Srv[]; alerts: Alert[]; open: boolean; onToggle: () => void }) {
++  const mine = apps.filter((a) => a.broker_id === b.id && a.status !== "DISABLED")
++    .sort((x, y) => (x.status === "DOWN" ? 0 : 1) - (y.status === "DOWN" ? 0 : 1) || x.name.localeCompare(y.name));
++  const down = mine.filter((a) => a.status === "DOWN").length;
++  const ss = servers.filter((s) => (s.broker_code ?? "").toUpperCase() === b.code.toUpperCase());
++  const upS = ss.filter((s) => s.up).length;
++  const openAlerts = alerts.filter((a) => (a.broker_code ?? "").toUpperCase() === b.code.toUpperCase()).length;
++  const base = `/broker/${encodeURIComponent(b.code)}`;
++  return (
++    <li style={{ borderBottom: `1px solid ${v("line")}`, background: open ? v("lane-open") : v("lane") }} data-testid={`lane-${b.code}`}>
++      <div className="grid grid-cols-1 items-center gap-3 px-5 py-4 lg:grid-cols-[minmax(170px,1fr)_minmax(0,1.7fr)_minmax(300px,1.6fr)_auto] lg:gap-6">
++        <button type="button" onClick={onToggle} aria-expanded={open} className="min-w-0 text-left" data-testid={`lane-toggle-${b.code}`}>
++          <span className="block truncate font-display text-[20px] font-[620] tracking-[-0.01em]">{b.name}</span>
++          <span className="text-[13px] font-semibold" style={{ color: down ? v("bad") : mine.length ? v("ok") : v("muted") }}>
++            {mine.length ? `${mine.length - down} running, ${down} stopped` : "No applications yet"}</span>
++        </button>
++        <div className="flex flex-wrap items-center gap-[7px]" aria-label="Applications">
++          {mine.map((a) => (
++            <Link key={a.id} to={`${base}/app/${a.id}`} title={`${a.name} — ${a.status === "UP" ? "running" : a.status === "DOWN" ? "stopped" : "not reporting yet"}`}
++              aria-label={`${a.name}: ${a.status === "UP" ? "running" : a.status === "DOWN" ? "stopped" : "not reporting yet"}`}
++              className={`ma-dot ${a.status === "UP" ? "ma-dot-up" : a.status === "DOWN" ? "ma-dot-down" : "ma-dot-unk"}`} />
++          ))}
++        </div>
++        <div className="min-w-0" data-testid={`lane-servers-${b.code}`}>
++          {!ss.length ? <span className="text-[13px]" style={{ color: v("muted") }}>No servers linked to this broker</span> : (
++            <div className="grid gap-2">
++              <span className="flex flex-wrap items-center gap-x-3 text-[13px] font-semibold" style={{ color: upS < ss.length ? v("bad") : v("text") }}>
++                <span className="inline-flex items-center gap-1.5"><Server className="h-4 w-4 opacity-70" />{ss.length} server{ss.length > 1 ? "s" : ""}, {upS === ss.length ? "all up" : `${ss.length - upS} down`}</span>
++                {openAlerts > 0 && <span className="inline-flex items-center gap-1" style={{ color: v("warn") }}><AlertTriangle className="h-3.5 w-3.5" />{openAlerts} above the line</span>}
++              </span>
++              <span className="flex gap-3">
++                <Meter label="CPU" p={worst(ss.map((s) => s.cpu_pct))} />
++                <Meter label="RAM" p={worst(ss.map((s) => s.memory?.used_pct))} />
++                <Meter label="Disk" p={worst(ss.flatMap((s) => s.disks.map((d) => d.used_pct)))} />
++              </span>
++            </div>
++          )}
++        </div>
++        <button type="button" onClick={onToggle} aria-label={open ? `Minimise ${b.name}` : `Expand ${b.name}`}
++          className="hidden h-9 w-9 place-items-center justify-self-end rounded-full lg:grid" style={{ background: v("chip") }}>
++          <ChevronDown className={`h-4 w-4 transition-transform ${open ? "rotate-180" : ""}`} /></button>
++      </div>
++      {open && (
++        <div className="grid grid-cols-1 gap-6 px-5 pb-5 lg:grid-cols-2" data-testid={`lane-detail-${b.code}`}>
++          <div>
++            <div className="mb-2 flex items-baseline justify-between text-[13px] font-semibold"><span>Applications</span>
++              <Link to={`${base}/heartbeat`} className="font-semibold hover:underline" style={{ color: v("muted") }}>Open Heartbeat</Link></div>
++            <ul className="overflow-hidden rounded-xl" style={{ border: `1px solid ${v("line")}` }}>
++              {mine.map((a) => (
++                <li key={a.id} style={{ borderBottom: `1px solid ${v("line")}` }}>
++                  <Link to={`${base}/app/${a.id}`} className="flex items-center gap-3 px-3 py-2 text-[13px] hover:opacity-80">
++                    <i className={`ma-dot !h-2.5 !w-2.5 ${a.status === "UP" ? "ma-dot-up" : a.status === "DOWN" ? "ma-dot-down" : "ma-dot-unk"}`} />
++                    <span className="min-w-0 flex-1 truncate font-semibold">{a.name}</span>
++                    <span className="shrink-0 text-[12px]" style={{ color: a.status === "DOWN" ? v("bad") : v("muted") }}>
++                      {a.status === "DOWN" ? <>stopped <Elapsed since={a.last_status_change_at} /></> : a.status === "UP" ? <>beat <Elapsed since={a.last_heartbeat_at} /></> : "not reporting yet"}</span>
++                  </Link>
++                </li>
++              ))}
++              {!mine.length && <li className="px-3 py-2 text-[13px]" style={{ color: v("muted") }}>No applications yet.</li>}
++            </ul>
++          </div>
++          <div>
++            <div className="mb-2 flex items-baseline justify-between text-[13px] font-semibold"><span>Servers</span>
++              <Link to={`${base}/servers`} className="font-semibold hover:underline" style={{ color: v("muted") }}>Open Server Health</Link></div>
++            {!ss.length ? <p className="rounded-xl px-3 py-3 text-[13px]" style={{ border: `1px solid ${v("line")}`, color: v("muted") }}>No servers are linked to {b.name}. An administrator links them in Server Health Setup.</p> : (
++              <ul className="grid gap-3">
++                {ss.map((s) => (
++                  <li key={s.id} className="rounded-xl px-3 py-3" style={{ border: `1px solid ${v("line")}` }}>
++                    <div className="mb-2 flex items-center justify-between gap-2 text-[13.5px]">
++                      <span className="min-w-0 truncate font-semibold">{s.name}{s.host_name && s.host_name !== s.name ? <span className="font-normal" style={{ color: v("muted") }}> ({s.host_name})</span> : null}</span>
++                      <span className="shrink-0 text-[12px] font-bold" style={{ color: s.up ? v("ok") : v("bad") }}>{s.up ? "Up" : "Not reporting"}</span>
++                    </div>
++                    <div className="flex flex-wrap gap-3">
++                      <Meter label="CPU" p={s.cpu_pct} /><Meter label="RAM" p={s.memory?.used_pct} /><Meter label="Page file" p={s.swap?.used_pct} />
++                      {s.disks.map((d) => <Meter key={d.name} label={`Disk ${d.name}`} p={d.used_pct} />)}
++                    </div>
++                  </li>
++                ))}
++              </ul>
++            )}
++          </div>
++        </div>
++      )}
++    </li>
++  );
++}
++
++/* --------------------------------------------------------- action needed */
++const TAGS: Record<string, string> = { "HEARTBEAT MISSING": "Heartbeat missing", "HEARTBEAT RESTORED": "Heartbeat restored",
++  "RESOURCE WARNING": "Warning", "RESOURCE CRITICAL": "Critical", "RESOLVED": "Back to normal", "SERVER DOWN": "Server not reporting" };
++function mailTitle(subject: string) {
++  const tags = [...subject.matchAll(/\[([^\]]+)\]/g)].map((m) => m[1]);
++  const rest = subject.replace(/\[[^\]]+\]\s*/g, "").trim();
++  const tag = tags.slice(1).filter((x) => x !== "REMINDER").map((x) => TAGS[x] ?? x)[0] ?? "";
++  return { title: tag ? `${tag}${rest ? `: ${rest}` : ""}` : rest, who: tags[0] ?? "" };
++}
++
++export function ActionNeeded({ tz, esDown, workerOff, brokers, down, srvDown, hot, notes }: { tz: string; esDown: boolean; workerOff: boolean; brokers: LiveBroker[];
++  down: LiveApp[]; srvDown: Srv[]; hot: Alert[]; notes: Note[] }) {
++  const [open, setOpen] = useState(false);
++  const withDown = brokers.filter((b) => down.some((a) => a.broker_id === b.id));
++  const count = (esDown ? 1 : 0) + (workerOff ? 1 : 0) + withDown.length + srvDown.length + hot.length;
++  const parts = [esDown && "Elasticsearch is not answering", workerOff && "the monitoring engine is not running",
++    down.length && `${down.length} stopped application${down.length > 1 ? "s" : ""} in ${withDown.length} broker${withDown.length > 1 ? "s" : ""}`,
++    srvDown.length && `${srvDown.length} server${srvDown.length > 1 ? "s" : ""} not reporting`,
++    hot.length && `${hot.length} server reading${hot.length > 1 ? "s" : ""} above the alert line`].filter(Boolean) as string[];
++  return (
++    <section className="mt-6 overflow-hidden rounded-[22px] border border-pm-border bg-pm-surface" data-testid="attention">
++      <button type="button" onClick={() => setOpen(!open)} aria-expanded={open} className="flex w-full items-center gap-4 px-5 py-4 text-left sm:px-6" data-testid="attention-toggle">
++        <span className={`grid h-11 w-11 shrink-0 place-items-center rounded-full ${count ? "bg-pm-badbg text-pm-bad" : "bg-pm-okbg text-pm-ok"}`}>
++          {count ? <AlertTriangle className="h-5 w-5" /> : <HeartPulse className="h-5 w-5" />}</span>
++        <span className="min-w-0 flex-1">
++          <span className="block font-display text-[21px] font-[650] tracking-[-0.01em] text-pm-text">{count ? "Action needed" : "Nothing needs attention"}</span>
++          <span className="block text-[13.5px] text-pm-muted">{count ? parts.join(", ") + "." : "Every application is running and every server is within limits."}</span>
++        </span>
++        {count > 0 && <span className="rounded-full bg-pm-badbg px-2.5 py-0.5 text-[13px] font-bold text-pm-bad">{count}</span>}
++        <ChevronDown className={`h-5 w-5 shrink-0 text-pm-muted transition-transform ${open ? "rotate-180" : ""}`} />
++      </button>
++      {open && (
++        <div className="border-t border-pm-border px-5 pb-5 sm:px-6" data-testid="attention-detail">
++          <ul className="divide-y divide-pm-border">
++            {esDown && <Row tone="bad" icon={<Database />} title="Elasticsearch is not answering" sub="Heartbeats and logs cannot be read until it is back." />}
++            {workerOff && <Row tone="bad" icon={<HeartPulse />} title="The monitoring engine is not running" sub="Statuses are not being refreshed." />}
++            {withDown.map((b) => {
++              const mine = down.filter((a) => a.broker_id === b.id);
++              const base = `/broker/${encodeURIComponent(b.code)}`;
++              return (
++                <Row key={b.id} tone="bad" icon={<HeartPulse />}
++                  title={<><Link to={base} className="hover:underline">{b.name}</Link> <span className="font-normal text-pm-muted">— {mine.length} stopped (oldest <Elapsed since={mine[0].last_status_change_at} />)</span></>}
++                  sub={<span className="mt-1.5 flex flex-wrap gap-1.5">{mine.map((a) => (
++                    <Link key={a.id} to={`${base}/app/${a.id}`} className="rounded-md bg-pm-badbg px-2 py-0.5 text-[12px] font-semibold text-pm-bad hover:underline" title={`Last heartbeat ${fmtStamp(a.last_heartbeat_at, tz)}`}>{a.name}</Link>
++                  ))}</span>} />
++              );
++            })}
++            {srvDown.map((s) => <Row key={s.id} tone="bad" icon={<ServerOff />} title={<>{s.name} <span className="font-normal text-pm-muted">not reporting</span></>} sub="Prometheus cannot read this server." />)}
++            {hot.map((x, i) => (
++              <Row key={i} tone={x.level === "CRITICAL" ? "bad" : "warn"} icon={<Gauge />}
++                title={<>{METRIC[x.metric] ?? x.metric}{x.item ? ` ${x.item}` : ""} at {x.value?.toFixed(0)}% <span className="font-normal text-pm-muted">on {x.server}</span></>}
++                sub={<>{x.level === "CRITICAL" ? "Critical" : "Warning"} since {fmtStamp(x.since, tz)}</>} />
++            ))}
++          </ul>
++          {notes.length > 0 && (
++            <div className="mt-4 rounded-xl bg-pm-surface2 px-4 py-3" data-testid="recent-alert-mails">
++              <div className="mb-1.5 flex items-baseline justify-between gap-3 text-[13px] font-semibold text-pm-text">Latest alert emails
++                <Link to="/reports" className="text-pm-accent hover:underline">All emails</Link></div>
++              <ul className="space-y-1">{notes.map((n) => {
++                const m = mailTitle(n.subject);
++                return (
++                  <li key={n.id} className="flex items-start gap-2 text-[12.5px]">
++                    <Mail className={`mt-0.5 h-3.5 w-3.5 shrink-0 ${n.kind === "RESOLVED" || n.severity === "RECOVERED" ? "text-pm-ok" : "text-pm-bad"}`} />
++                    <span className="min-w-0 flex-1 truncate text-pm-text">{m.title}<span className="text-pm-muted"> — {m.who}, {fmtStamp(n.created_at, tz)}</span></span>
++                  </li>
++                );
++              })}</ul>
++            </div>
++          )}
++        </div>
++      )}
++    </section>
++  );
++}
++
++function Row({ tone, icon, title, sub }: { tone: "bad" | "warn"; icon: React.ReactNode; title: React.ReactNode; sub: React.ReactNode }) {
++  return (
++    <li className="flex items-start gap-3 py-3">
++      <span className={`mt-0.5 grid h-8 w-8 shrink-0 place-items-center rounded-full [&>svg]:h-4 [&>svg]:w-4 ${tone === "bad" ? "bg-pm-badbg text-pm-bad" : "bg-amber-500/15 text-amber-800 dark:text-amber-400"}`}>{icon}</span>
++      <span className="min-w-0"><span className="block text-[14.5px] font-semibold text-pm-text">{title}</span><span className="block text-[12.5px] text-pm-muted">{sub}</span></span>
++    </li>
++  );
++}
+diff -ruN -x '*.gif' b28/frontend/src/pages/premium/ReportsAlertsPage.tsx b29/frontend/src/pages/premium/ReportsAlertsPage.tsx
+--- b28/frontend/src/pages/premium/ReportsAlertsPage.tsx	2026-11-30 05:31:23.062095459 +0000
++++ b29/frontend/src/pages/premium/ReportsAlertsPage.tsx	2026-11-30 06:10:38.361582778 +0000
+@@ -22,8 +22,8 @@
+ };
+ const kindOf = (n: { kind: string; severity: string | null }) => KIND[n.kind === "HEARTBEAT" ? `HEARTBEAT/${n.severity}` : n.kind] ?? [n.kind, ""];
+ const STATUS: Record<string, [string, string]> = {
+-  SENT: ["Sent", "text-pm-ok"], FAILED: ["Failed", "text-pm-bad"], NO_RECIPIENTS: ["No recipients", "text-amber-500"],
+-  MAIL_NOT_CONFIGURED: ["Mail not set up", "text-amber-500"], PENDING: ["Pending", "text-pm-muted"],
++  SENT: ["Sent", "text-pm-ok"], FAILED: ["Failed", "text-pm-bad"], NO_RECIPIENTS: ["No recipients", "text-amber-700 dark:text-amber-400"],
++  MAIL_NOT_CONFIGURED: ["Mail not set up", "text-amber-700 dark:text-amber-400"], PENDING: ["Pending", "text-pm-muted"],
+   SWITCHED_OFF: ["Switched off", "text-pm-muted"],
+ };
+ const METRIC: Record<string, string> = { cpu: "CPU", memory: "Memory", pagefile: "Page file", cache: "Cache", disk: "Disk", status: "Server status" };
+@@ -107,7 +107,7 @@
+ }
+ 
+ function Level({ l }: { l: string }) {
+-  const c = l === "CRITICAL" ? "bg-pm-badbg text-pm-bad" : "bg-amber-500/15 text-amber-500";
++  const c = l === "CRITICAL" ? "bg-pm-badbg text-pm-bad" : "bg-amber-500/15 text-amber-800 dark:text-amber-400";
+   return <span className={`rounded-md px-2 py-0.5 text-[11.5px] font-extrabold ${c}`}>{l}</span>;
+ }
+ 
+diff -ruN -x '*.gif' b28/frontend/src/pages/premium/ServerHealthPage.tsx b29/frontend/src/pages/premium/ServerHealthPage.tsx
+--- b28/frontend/src/pages/premium/ServerHealthPage.tsx	2026-11-30 05:31:23.063190588 +0000
++++ b29/frontend/src/pages/premium/ServerHealthPage.tsx	2026-11-30 06:10:38.361697295 +0000
+@@ -31,7 +31,7 @@
+ 
+ const RANGES = [["1h", "1 hour"], ["6h", "6 hours"], ["24h", "24 hours"], ["7d", "7 days"]] as const;
+ const lvl = (p: number | null | undefined, warn = 75, bad = 90) => (p == null ? "unk" : p >= bad ? "bad" : p >= warn ? "warn" : "ok");
+-const TXT = { ok: "text-pm-ok", warn: "text-amber-500", bad: "text-pm-bad", unk: "text-pm-unk" };
++const TXT = { ok: "text-pm-ok", warn: "text-amber-700 dark:text-amber-400", bad: "text-pm-bad", unk: "text-pm-unk" };
+ const BG = { ok: "bg-pm-ok", warn: "bg-amber-500", bad: "bg-pm-bad", unk: "bg-pm-unk" };
+ 
+ export const bytes = (b: number | null | undefined) => {
+@@ -183,7 +183,10 @@
+           {!open && (
+             <div className="flex flex-wrap items-center gap-2" data-testid="mini-stats">
+               {([["CPU", s.cpu_pct, 75], ["RAM", s.memory.used_pct, 75], ["Storage", s.storage.used_pct, 80]] as const).map(([k, v, w]) => (
+-                <span key={k} className="rounded-lg bg-pm-surface2 px-2.5 py-1 text-[12px] text-pm-muted">{k} <b className={`tabular-nums ${TXT[lvl(v, w, 90)]}`}>{pct(v)}</b></span>
++                <span key={k} className="grid w-[104px] gap-1 text-[12px] text-pm-muted">
++                  <span className="flex justify-between">{k}<b className={`tabular-nums ${TXT[lvl(v, w, 90)]}`}>{pct(v)}</b></span>
++                  <span className="h-1.5 overflow-hidden rounded-full bg-pm-surface2"><i className={`block h-full rounded-full bg-current ${TXT[lvl(v, w, 90)]}`} style={{ width: `${Math.min(100, v ?? 0)}%` }} /></span>
++                </span>
+               ))}
+               {s.disks.filter((d) => (d.used_pct ?? 0) >= 90).map((d) => <span key={d.name} className="rounded-lg bg-pm-badbg px-2.5 py-1 text-[12px] font-semibold text-pm-bad">{d.name} {pct(d.used_pct)}</span>)}
+             </div>
+@@ -214,10 +217,12 @@
+             <LineChart label="Network" tz={tz} fmt={(v) => bits(v).replace(/\.\d+ /, " ")} tipFmt={bits} series={[{ name: "In", cls: "text-pm-ok", points: s.series.net_in }, { name: "Out", cls: "text-pm-accent", points: s.series.net_out }]} />
+           </Panel>
+           <Panel title="Disk activity" now={<>R {perSec(s.disk_io.read_bytes_per_s)} · W {perSec(s.disk_io.write_bytes_per_s)}</>}>
+-            <LineChart label="Disk activity" tz={tz} fmt={(v) => perSec(v).replace(/\.\d+ /, " ")} tipFmt={perSec} series={[{ name: "Read", cls: "text-amber-500", points: s.series.disk_read }, { name: "Write", cls: "text-pink-500", points: s.series.disk_write }]} />
++            <LineChart label="Disk activity" tz={tz} fmt={(v) => perSec(v).replace(/\.\d+ /, " ")} tipFmt={perSec} series={[{ name: "Read", cls: "text-amber-700 dark:text-amber-400", points: s.series.disk_read }, { name: "Write", cls: "text-pink-500", points: s.series.disk_write }]} />
+           </Panel>
+         </div>
+ 
++        <Patterns id={s.id} tz={tz} />
++
+         <div className="mt-5 grid grid-cols-1 gap-4 xl:grid-cols-[1.4fr,1fr]">
+           <div className="rounded-xl border border-pm-border">
+             <div className="flex items-center gap-2 border-b border-pm-border px-4 py-2.5 text-[13.5px] font-bold text-pm-text"><HardDrive className="h-4 w-4 text-pm-muted" />Drives</div>
+@@ -281,11 +286,18 @@
+   return (
+     <div className="flex items-center gap-3 rounded-xl bg-pm-surface2/60 p-3 sm:p-4" data-testid={`ring-${label}`}>
+       <div className={`relative h-[76px] w-[76px] shrink-0 ${TXT[l]}`}>
+-        <svg viewBox="0 0 76 76" className="h-full w-full -rotate-90">
+-          <circle cx="38" cy="38" r={R} fill="none" strokeWidth="8" className="stroke-pm-border" />
+-          {value != null && <circle cx="38" cy="38" r={R} fill="none" strokeWidth="8" stroke="currentColor" strokeLinecap="round" strokeDasharray={`${(v / 100) * C} ${C}`} />}
++        <svg viewBox="0 0 76 76" className="h-full w-full -rotate-90 overflow-visible">
++          <defs>
++            <linearGradient id={`rg-${label.replace(/\W/g, "")}`} x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stopColor="currentColor" stopOpacity="1" /><stop offset="100%" stopColor="currentColor" stopOpacity=".55" /></linearGradient>
++            <filter id={`rf-${label.replace(/\W/g, "")}`} x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="2.5" /></filter>
++          </defs>
++          <circle cx="38" cy="38" r={R} fill="none" strokeWidth="7" className="stroke-pm-border" strokeOpacity=".7" />
++          {value != null && <>
++            <circle cx="38" cy="38" r={R} fill="none" strokeWidth="7" stroke="currentColor" strokeOpacity=".35" strokeLinecap="round" strokeDasharray={`${(v / 100) * C} ${C}`} filter={`url(#rf-${label.replace(/\W/g, "")})`} />
++            <circle cx="38" cy="38" r={R} fill="none" strokeWidth="7" stroke={`url(#rg-${label.replace(/\W/g, "")})`} strokeLinecap="round" strokeDasharray={`${(v / 100) * C} ${C}`} />
++          </>}
+         </svg>
+-        <div className="absolute inset-0 flex items-center justify-center text-[16px] font-extrabold tabular-nums">{value == null ? "—" : `${Math.round(value)}%`}</div>
++        <div className="absolute inset-0 flex items-center justify-center font-display text-[17px] font-[680] tabular-nums">{value == null ? "—" : `${Math.round(value)}%`}</div>
+       </div>
+       <div className="min-w-0">
+         <div className="flex items-center gap-1.5 text-[13px] font-bold text-pm-text [&>svg]:h-4 [&>svg]:w-4 [&>svg]:text-pm-muted">{icon}{label}</div>
+@@ -331,3 +343,69 @@
+     </div>
+   );
+ }
++
++interface Pat { avg: number | null; peak: { value: number; at: string } | null; hours: (number | null)[]; busiest: number[]; quietest: number | null;
++  spike_line?: number; spikes: { start: string; end: string; peak: number; at: string }[] }
++const hourLabel = (h: number) => `${((h + 11) % 12) + 1} ${h < 12 ? "AM" : "PM"}`;
++
++/** Busiest hours of the day (average per hour) and spikes far above that server's normal, from Prometheus history. */
++function Patterns({ id, tz }: { id: string; tz: string }) {
++  const [days, setDays] = useState(7);
++  const [metric, setMetric] = useState<"cpu" | "memory">("cpu");
++  const { data, error } = useFetch<{ cpu: Pat; memory: Pat }>(`/server-health/servers/${id}/patterns`, { days }, 300_000);
++  const p = data?.[metric];
++  const max = Math.max(1, ...(p?.hours ?? []).map((v) => v ?? 0));
++  return (
++    <div className="mt-5 rounded-xl border border-pm-border p-4" data-testid="patterns">
++      <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
++        <div>
++          <div className="text-[13.5px] font-bold text-pm-text">Busiest hours and spikes</div>
++          <div className="text-[12px] text-pm-muted">Average {metric === "cpu" ? "CPU" : "memory"} for each hour of the day over the last {days === 1 ? "24 hours" : `${days} days`}</div>
++        </div>
++        <div className="flex flex-wrap gap-2">
++          <div className="flex rounded-lg bg-pm-surface2 p-0.5">{(["cpu", "memory"] as const).map((m) => (
++            <button key={m} onClick={() => setMetric(m)} aria-pressed={metric === m} className={`rounded-md px-2.5 py-1 text-[12px] font-semibold ${metric === m ? "bg-pm-surface text-pm-text shadow-sm" : "text-pm-muted"}`}>{m === "cpu" ? "CPU" : "Memory"}</button>
++          ))}</div>
++          <div className="flex rounded-lg bg-pm-surface2 p-0.5">{[1, 7, 14].map((d) => (
++            <button key={d} onClick={() => setDays(d)} aria-pressed={days === d} className={`rounded-md px-2.5 py-1 text-[12px] font-semibold ${days === d ? "bg-pm-surface text-pm-text shadow-sm" : "text-pm-muted"}`}>{d === 1 ? "24 h" : `${d} days`}</button>
++          ))}</div>
++        </div>
++      </div>
++      {error ? <p className="text-[13px] text-pm-bad">{error}</p> : !p ? <p className="flex items-center gap-2 text-[13px] text-pm-muted"><Loader2 className="h-4 w-4 animate-spin" />Reading history…</p> : (
++        <div className="grid grid-cols-1 gap-5 xl:grid-cols-[1.6fr,1fr]">
++          <div>
++            <div className="flex h-[120px] items-end gap-[3px]" role="img" aria-label="Average per hour of day">
++              {p.hours.map((v, h) => {
++                const top = p.busiest.includes(h);
++                return (
++                  <div key={h} className="group relative flex h-full flex-1 flex-col justify-end" title={`${hourLabel(h)}: ${v == null ? "no data" : `${v.toFixed(0)}% on average`}`}>
++                    <div className={`w-full rounded-t-[4px] transition-all ${v == null ? "bg-pm-surface2" : top ? "bg-gradient-to-t from-amber-500/70 to-amber-400" : "bg-pm-accent"}`}
++                      style={{ height: `${v == null ? 4 : Math.max(4, (v / max) * 100)}%`, opacity: v == null || top ? 1 : 0.35 + 0.5 * (v / max) }} />
++                  </div>
++                );
++              })}
++            </div>
++            <div className="mt-1 flex justify-between text-[10.5px] text-pm-muted"><span>12 AM</span><span>6 AM</span><span>12 PM</span><span>6 PM</span><span>11 PM</span></div>
++            <div className="mt-3 flex flex-wrap gap-x-6 gap-y-1 text-[12.5px] text-pm-muted">
++              <span>Busiest: <b className="text-amber-700 dark:text-amber-400">{p.busiest.map(hourLabel).join(", ") || "—"}</b></span>
++              <span>Quietest: <b className="text-pm-text">{p.quietest == null ? "—" : hourLabel(p.quietest)}</b></span>
++              <span>Average: <b className="text-pm-text">{pct(p.avg)}</b></span>
++              <span>Highest: <b className="text-pm-text">{p.peak ? `${pct(p.peak.value)} on ${fmtStamp(p.peak.at, tz)}` : "—"}</b></span>
++            </div>
++          </div>
++          <div>
++            <div className="mb-1.5 text-[12.5px] font-semibold text-pm-text">Spikes {p.spike_line != null && <span className="font-normal text-pm-muted">(far above normal for that hour)</span>}</div>
++            {!p.spikes.length ? <p className="rounded-lg bg-pm-okbg px-3 py-2 text-[12.5px] font-semibold text-pm-ok">No unusual spikes in this period.</p> : (
++              <ul className="space-y-1.5">{p.spikes.slice(0, 6).map((sp) => (
++                <li key={sp.start} className="flex items-center justify-between gap-3 rounded-lg bg-pm-surface2 px-3 py-1.5 text-[12.5px]">
++                  <span className="text-pm-text">{fmtStamp(sp.at, tz)}</span>
++                  <span className="font-bold tabular-nums text-pm-bad">{pct(sp.peak)}</span>
++                </li>
++              ))}</ul>
++            )}
++          </div>
++        </div>
++      )}
++    </div>
++  );
++}
+diff -ruN -x '*.gif' b28/frontend/src/pages/premium/UsersAccessPage.tsx b29/frontend/src/pages/premium/UsersAccessPage.tsx
+--- b28/frontend/src/pages/premium/UsersAccessPage.tsx	2026-11-30 05:31:23.062184006 +0000
++++ b29/frontend/src/pages/premium/UsersAccessPage.tsx	2026-11-30 06:10:38.361655549 +0000
+@@ -51,7 +51,7 @@
+                     : u.broker_access.length ? u.broker_access.map((a) => bname(a.broker_id)).join(", ")
+                     : <span className="text-pm-bad">No brokers — sees nothing</span>}
+                 </div>
+-                <span className={`rounded-lg px-2.5 py-1 text-[12px] font-bold ${!u.is_active ? "bg-pm-badbg text-pm-bad" : u.locked ? "bg-amber-500/15 text-amber-500" : "bg-pm-okbg text-pm-ok"}`}>
++                <span className={`rounded-lg px-2.5 py-1 text-[12px] font-bold ${!u.is_active ? "bg-pm-badbg text-pm-bad" : u.locked ? "bg-amber-500/15 text-amber-800 dark:text-amber-400" : "bg-pm-okbg text-pm-ok"}`}>
+                   {!u.is_active ? "Disabled" : u.locked ? "Locked" : "Active"}
+                 </span>
+                 <div className="flex gap-1">
+@@ -156,7 +156,7 @@
+           Account active <span className="text-[12.5px] text-pm-muted">(untick to block sign-in immediately)</span>
+         </label>
+       )}
+-      {user?.locked && <p className="mt-2 flex items-center gap-1.5 text-[12.5px] text-amber-500"><KeyRound className="h-3.5 w-3.5" />Locked after wrong passwords — saving unlocks it.</p>}
++      {user?.locked && <p className="mt-2 flex items-center gap-1.5 text-[12.5px] text-amber-700 dark:text-amber-400"><KeyRound className="h-3.5 w-3.5" />Locked after wrong passwords — saving unlocks it.</p>}
+     </Dialog>
+   );
+ }
+diff -ruN -x '*.gif' b28/frontend/src/pages/premium/VersionsPage.tsx b29/frontend/src/pages/premium/VersionsPage.tsx
+--- b28/frontend/src/pages/premium/VersionsPage.tsx	2026-11-30 05:31:23.062590824 +0000
++++ b29/frontend/src/pages/premium/VersionsPage.tsx	2026-11-30 06:10:38.361615520 +0000
+@@ -12,7 +12,7 @@
+ interface Matrix { reference: string | null; columns: { code: string; name: string; reference: boolean }[]; rows: { application: string; cells: Record<string, Cell | null> }[] }
+ interface Hist { broker_code: string; application: string; items: { version: string; source: string; from: string; last_seen: string; recorded_by: string | null; note: string | null; sample: string | null }[] }
+ 
+-const VS = { same: ["Same", "bg-pm-okbg text-pm-ok"], behind: ["Behind", "bg-pm-badbg text-pm-bad"], ahead: ["Ahead", "bg-amber-500/15 text-amber-500"] } as const;
++const VS = { same: ["Same", "bg-pm-okbg text-pm-ok"], behind: ["Behind", "bg-pm-badbg text-pm-bad"], ahead: ["Ahead", "bg-amber-500/15 text-amber-800 dark:text-amber-400"] } as const;
+ 
+ /** ModernAlgos production versions and each client's versions side by side. */
+ export default function VersionsPage() {
+diff -ruN -x '*.gif' b28/frontend/src/routes/AppRoutes.tsx b29/frontend/src/routes/AppRoutes.tsx
+--- b28/frontend/src/routes/AppRoutes.tsx	2026-11-30 05:31:23.064154892 +0000
++++ b29/frontend/src/routes/AppRoutes.tsx	2026-11-30 06:10:38.361853917 +0000
+@@ -6,6 +6,8 @@
+ import LoginPage from "@/pages/LoginPage";
+ 
+ const AllBrokers = lazy(() => import("@/pages/AllBrokersPage"));
++const Home = lazy(() => import("@/pages/premium/HomePage"));
++const BrokerHome = lazy(() => import("@/pages/premium/BrokerHomePage"));
+ const BrokerDashboard = lazy(() => import("@/pages/BrokerDashboardPage"));
+ const UsersAccess = lazy(() => import("@/pages/premium/UsersAccessPage"));
+ const SimpleSettings = lazy(() => import("@/pages/premium/SimpleSettingsPage"));
+@@ -37,8 +39,10 @@
+       <Routes>
+         <Route path="/login" element={<LoginPage />} />
+         <Route element={<RequireAuth><PremiumLayout /></RequireAuth>}>
+-          <Route index element={<AllBrokers />} />
+-          <Route path="broker/:code" element={<BrokerDashboard />} />
++          <Route index element={<Home />} />
++          <Route path="heartbeat" element={<AllBrokers />} />
++          <Route path="broker/:code" element={<BrokerHome />} />
++          <Route path="broker/:code/heartbeat" element={<BrokerDashboard />} />
+           <Route path="broker/:code/app/:id" element={<AppHistory />} />
+           <Route path="broker/:code/servers" element={<ServerHealth />} />
+           <Route path="servers" element={<OverviewServers />} />

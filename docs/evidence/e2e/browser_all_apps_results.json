@@ -1,0 +1,32 @@
+[
+ [
+  "overview: 5 brokers incl. Dhan, UNKNOWN tile hidden",
+  true,
+  "['5 Total Brokers', '21 Total Applications', '5 UP', '16 DOWN']"
+ ],
+ [
+  "Kedia: all 6 applications shown; heartbeat apps UP, others DOWN",
+  true,
+  "{'AT_Trades': 'UP', 'BinFileWriting': 'DOWN', 'Inmem_Data': 'DOWN', 'OrdersStatus_Update': 'UP', 'Research_Picks_Live': 'DOWN', 'WeeklySettlement': 'DOWN'}"
+ ],
+ [
+  "never-heartbeat card says NOT OK and 'never received'",
+  true,
+  "BinFileWriting | ! | HEARTBEAT NOT OK | Last heartbeat | never received | Time elapsed | never | Expected every | 30 s \u00b7 timeout 30 s | Monitoring | Active | History \u2192"
+ ],
+ [
+  "Up filter shows the 2 heartbeat apps",
+  true,
+  ""
+ ],
+ [
+  "Univest: 5 applications",
+  true,
+  ""
+ ],
+ [
+  "no page errors",
+  true,
+  "[]"
+ ]
+]

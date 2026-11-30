@@ -1,0 +1,42 @@
+[
+ [
+  "settings shows heartbeat defaults (30/30/10) and no SMTP/email",
+  true,
+  ""
+ ],
+ [
+  "ES address not shown in settings",
+  true,
+  "."
+ ],
+ [
+  "/system renders without email/notification UI",
+  true,
+  ""
+ ],
+ [
+  "/alerts/history renders without email/notification UI",
+  true,
+  ""
+ ],
+ [
+  "/brokers renders without email/notification UI",
+  true,
+  ""
+ ],
+ [
+  "/users renders without email/notification UI",
+  true,
+  ""
+ ],
+ [
+  "/overview renders without email/notification UI",
+  true,
+  ""
+ ],
+ [
+  "no console/page errors on admin pages",
+  true,
+  "[]"
+ ]
+]

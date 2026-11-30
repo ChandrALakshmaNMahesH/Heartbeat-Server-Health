@@ -1,0 +1,1399 @@
+diff -ruN -x '*.gif' b27/backend/app/__init__.py b28/backend/app/__init__.py
+--- b27/backend/app/__init__.py	2026-11-27 11:43:39.958121419 +0000
++++ b28/backend/app/__init__.py	2026-11-27 13:48:57.699258014 +0000
+@@ -1,3 +1,3 @@
+ """Modern Algos Multi-Broker Heartbeat Monitoring Platform - backend package."""
+ 
+-__version__ = "2.7.0"
++__version__ = "2.8.0"
+diff -ruN -x '*.gif' b27/backend/app/api/v1/notifications.py b28/backend/app/api/v1/notifications.py
+--- b27/backend/app/api/v1/notifications.py	2026-11-27 11:43:39.948751824 +0000
++++ b28/backend/app/api/v1/notifications.py	2026-11-27 13:48:57.697006748 +0000
+@@ -35,7 +35,8 @@
+            "subject": n.subject, "recipients": n.recipients, "status": n.status, "error": n.error,
+            "created_at": n.created_at.isoformat(), "sent_at": n.sent_at.isoformat() if n.sent_at else None}
+     if body:
+-        out["body_html"] = n.body_html
++        from app.services.brand import inline_for_preview
++        out["body_html"] = inline_for_preview(n.body_html or "")
+     return out
+ 
+ 
+@@ -78,8 +79,29 @@
+ def notify_config(scope: AccessScope = Depends(require_perm(P_SETTINGS_MANAGE)), db: Session = Depends(get_db)):
+     keys = ["notify.admin_emails", "notify.broker_emails", "reports.enabled", "reports.times", "alerts.enabled",
+             "alerts.warning_pct", "alerts.critical_pct", "alerts.sustain_minutes", "alerts.repeat_hours",
+-            "alerts.server_down"]
+-    return {"mail": mail_status(), "settings": {k: get_setting(db, k) for k in keys}, "timezone": get_settings().app_timezone}
++            "alerts.server_down", "notify.off", "heartbeat_mail.enabled", "heartbeat_mail.grace_seconds",
++            "heartbeat_mail.apps_off"]
++    from app.services.notify import recipient_list
++    settings = {k: get_setting(db, k) for k in keys}
++    settings["notify.recipients"] = recipient_list(db)
++    return {"mail": mail_status(), "settings": settings,
++            "timezone": get_settings().app_timezone, "old_notifier": old_notifier_state()}
++
++
++def old_notifier_state() -> str:
++    """Whether the separate heartbeat-notifier service (sends the same heartbeat emails) is still running:
++    active / inactive / unknown. Read-only: the platform never starts or stops it."""
++    import shutil
++    import subprocess
++
++    if not shutil.which("systemctl"):
++        return "unknown"
++    try:
++        r = subprocess.run(["systemctl", "is-active", "heartbeat-notifier"], capture_output=True, text=True, timeout=3)
++    except (OSError, subprocess.SubprocessError):
++        return "unknown"
++    out = (r.stdout or "").strip()
++    return "active" if out == "active" else "inactive" if out in ("inactive", "failed", "unknown") else "unknown"
+ 
+ 
+ class TestMailIn(BaseModel):
+diff -ruN -x '*.gif' b27/backend/app/core/config.py b28/backend/app/core/config.py
+--- b27/backend/app/core/config.py	2026-11-27 11:43:39.949705730 +0000
++++ b28/backend/app/core/config.py	2026-11-27 13:48:57.697661099 +0000
+@@ -69,6 +69,9 @@
+     smtp_password: str = ""
+     smtp_from: str = ""
+     smtp_timeout_seconds: int = 20
++    smtp_from_name: str = "Modern Algos Monitoring"
++    # Logo and heartbeat animations used in the emails (copied from the existing notifier at upgrade time).
++    assets_dir: str = "/opt/modern-algos-heartbeat-platform/assets"
+     es_url: str = "http://127.0.0.1:9200"
+     es_username: str = ""
+     es_password: str = ""
+diff -ruN -x '*.gif' b27/backend/app/monitoring/heartbeat_mail.py b28/backend/app/monitoring/heartbeat_mail.py
+--- b27/backend/app/monitoring/heartbeat_mail.py	1970-01-01 00:00:00.000000000 +0000
++++ b28/backend/app/monitoring/heartbeat_mail.py	2026-11-27 13:48:57.698688829 +0000
+@@ -0,0 +1,123 @@
++"""Heartbeat MISSING / RESTORED emails, sent by the platform itself (replaces the separate notifier).
++
++Same rules as the existing /opt/heartbeat-notifier/notifier.py:
++* an application must stay DOWN for `heartbeat_mail.grace_seconds` (30) before the MISSING email;
++* RESTORED is sent when it is healthy again, with how long it was down;
++* nothing is sent outside the application's monitoring hours, or when the platform itself has not
++  polled for 3 minutes (so an Elasticsearch or platform outage does not send a flood of emails);
++* applications seen for the first time are only remembered, never alerted on old outages.
++
++On/off: `heartbeat_mail.enabled` (all), `notify.off` (per broker: "heartbeat") and
++`heartbeat_mail.apps_off` (per application id). While switched off the state is still followed,
++so switching on later never sends emails about old outages, and a RESTORED email is only sent
++when a MISSING email was sent for that outage.
++
++State is kept in the worker_status row "hbmail-state" (no extra table).
++"""
++from __future__ import annotations
++
++import logging
++from datetime import datetime, timezone
++
++from sqlalchemy.orm import Session
++
++from app.core.config import get_settings
++from app.models import Application, Broker, HeartbeatState, WorkerStatus
++from app.services import email_templates as tpl
++from app.services.notify import deliver, recipients_for, switched_off
++from app.services.settings_service import get_setting
++
++logger = logging.getLogger("heartbeat-mail")
++STATE_ROW = "hbmail-state"
++STALE_POLL_SECONDS = 180
++DOWN = {"UNHEALTHY", "DOWN", "MISSING", "NOT_OK", "FAILED", "CRITICAL"}
++UP = {"HEALTHY", "UP", "OK"}
++
++
++def _ts(v: datetime | None) -> datetime | None:
++    if v is None:
++        return None
++    return v.replace(tzinfo=timezone.utc) if v.tzinfo is None else v
++
++
++def _iso(v: datetime | None) -> str | None:
++    return v.isoformat() if v else None
++
++
++def _parse(v: str | None) -> datetime | None:
++    return datetime.fromisoformat(v) if v else None
++
++
++def _state_row(db: Session) -> WorkerStatus:
++    row = db.get(WorkerStatus, STATE_ROW)
++    if row is None:
++        row = WorkerStatus(name=STATE_ROW, status="RUNNING", details={"apps": {}})
++        db.add(row)
++    return row
++
++
++def cycle(db: Session, now: datetime) -> dict:
++    enabled = bool(get_setting(db, "heartbeat_mail.enabled"))
++    grace = int(get_setting(db, "heartbeat_mail.grace_seconds") or 30)
++    apps_off = {str(x) for x in (get_setting(db, "heartbeat_mail.apps_off") or [])}
++    tz = get_settings().app_timezone
++    row = _state_row(db)
++    known: dict = dict((row.details or {}).get("apps") or {})
++    rows = (db.query(Application, Broker, HeartbeatState)
++            .join(HeartbeatState, HeartbeatState.application_id == Application.id)
++            .outerjoin(Broker, Broker.id == Application.broker_id)
++            .filter(Application.enabled.is_(True)).all())
++    sent = 0
++    seen = set()
++    for app, broker, st in rows:
++        if broker is not None and not broker.enabled:
++            continue
++        key = str(app.id)
++        seen.add(key)
++        status = (st.status or "").upper()
++        changed = _ts(st.last_status_change_at) or now
++        polled = _ts(st.last_successful_poll_at)
++        mem = known.get(key)
++        if mem is None:                                   # first time: remember quietly
++            known[key] = {"sent": "DOWN" if status in DOWN else "UP",
++                          "down_since": _iso(changed) if status in DOWN else None, "mailed": False}
++            continue
++        if not st.in_schedule or polled is None or (now - polled).total_seconds() > STALE_POLL_SECONDS:
++            continue                                      # outside monitoring hours, or the platform is not polling
++        code = broker.code if broker else None
++        name = broker.name if broker else "Unknown broker"
++        down_for = (now - changed).total_seconds()
++        info = dict(broker=name, app=app.name, last_hb=_ts(st.last_heartbeat_at), timeout=int(
++            app.timeout_seconds or (broker.timeout_seconds if broker else None) or 30), index=app.index_pattern,
++            host=st.last_heartbeat_host, message=app.expected_heartbeat_message or (
++                broker.default_heartbeat_message if broker else None) or "HeartBeat : OK", now=now, tz=tz)
++        if status in DOWN and mem["sent"] != "DOWN" and down_for >= grace:
++            mailed = False
++            if enabled:
++                off = switched_off(db, "heartbeat", code) or key in apps_off
++                subject, html, text = tpl.heartbeat_email(down=True, down_for=down_for, **info)
++                n = deliver(db, kind="HEARTBEAT", severity="DOWN", subject=subject, html=html, text=text,
++                            recipients=recipients_for(db, "heartbeat", code), broker_code=code,
++                            audience="BROKER" if code else "ADMIN",
++                            details={"application_id": app.id, "event": "DOWN"}, switched_off=off)
++                mailed = n.status == "SENT"
++                sent += 1
++            known[key] = {"sent": "DOWN", "down_since": _iso(changed), "mailed": mailed}
++        elif status in UP and mem["sent"] == "DOWN":
++            start = _parse(mem.get("down_since")) or changed
++            if enabled and mem.get("mailed"):
++                off = switched_off(db, "heartbeat", code) or key in apps_off
++                subject, html, text = tpl.heartbeat_email(down=False, down_for=(changed - start).total_seconds(), **info)
++                deliver(db, kind="HEARTBEAT", severity="RECOVERED", subject=subject, html=html, text=text,
++                        recipients=recipients_for(db, "heartbeat", code), broker_code=code,
++                        audience="BROKER" if code else "ADMIN",
++                        details={"application_id": app.id, "event": "RECOVERED"}, switched_off=off)
++                sent += 1
++            known[key] = {"sent": "UP", "down_since": None, "mailed": False}
++    for key in list(known):                              # deleted or disabled applications
++        if key not in seen:
++            del known[key]
++    row.details = {"apps": known, "updated_at": now.isoformat()}
++    row.last_heartbeat_at = now
++    db.flush()
++    return {"enabled": enabled, "applications": len(seen), "emails": sent}
+diff -ruN -x '*.gif' b27/backend/app/monitoring/notifications.py b28/backend/app/monitoring/notifications.py
+--- b27/backend/app/monitoring/notifications.py	2026-11-27 11:43:39.955966183 +0000
++++ b28/backend/app/monitoring/notifications.py	2026-11-27 13:48:57.698647224 +0000
+@@ -26,7 +26,7 @@
+ from app.monitoring import server_health as sh
+ from app.services import email_templates as tpl
+ from app.services.live import build_snapshot
+-from app.services.notify import admin_recipients, broker_recipients, deliver
++from app.services.notify import deliver, recipients_for, switched_off
+ from app.services.settings_service import get_setting
+ 
+ logger = logging.getLogger("notifications")
+@@ -104,7 +104,7 @@
+     if only in (None, "ADMIN"):
+         subject, html, text = tpl.report_email(label=label, audience_name="All brokers", now=now, tz=tz, servers=servers,
+                                                brokers=hb, warn=warn, crit=crit, open_alerts=sum(open_by_broker.values()))
+-        out.append(deliver(db, kind="REPORT", subject=subject, html=html, text=text, recipients=admin_recipients(db),
++        out.append(deliver(db, kind="REPORT", subject=subject, html=html, text=text, recipients=recipients_for(db, "reports", None, "combined"),
+                            audience="ADMIN", details=details))
+     for b in hb:
+         if only not in (None, b["code"]):
+@@ -116,8 +116,8 @@
+                                                brokers=[b], warn=warn, crit=crit,
+                                                open_alerts=open_by_broker.get(b["code"].upper(), 0))
+         out.append(deliver(db, kind="REPORT", subject=subject, html=html, text=text,
+-                           recipients=broker_recipients(db, b["code"]), broker_code=b["code"], audience="BROKER",
+-                           details=details))
++                           recipients=recipients_for(db, "reports", b["code"], "broker"), broker_code=b["code"], audience="BROKER",
++                           details=details, switched_off=switched_off(db, "reports", b["code"])))
+     return out
+ 
+ 
+@@ -228,6 +228,7 @@
+ def _send_pair(db: Session, code: str | None, kind: str, severity: str | None, subject: str, html: str, text: str,
+                details: dict) -> None:
+     """Broker contacts and administrators get the message (each address once)."""
+-    to = broker_recipients(db, code) + admin_recipients(db)
++    to = recipients_for(db, "alerts", code)
+     deliver(db, kind=kind, severity=severity, subject=subject, html=html, text=text, recipients=to,
+-            broker_code=code, audience="BROKER" if code else "ADMIN", details=details)
++            broker_code=code, audience="BROKER" if code else "ADMIN", details=details,
++            switched_off=switched_off(db, "alerts", code))
+diff -ruN -x '*.gif' b27/backend/app/monitoring/server_health.py b28/backend/app/monitoring/server_health.py
+--- b27/backend/app/monitoring/server_health.py	2026-11-27 11:43:39.956210973 +0000
++++ b28/backend/app/monitoring/server_health.py	2026-11-27 13:48:57.698675438 +0000
+@@ -160,7 +160,10 @@
+ 
+ def _labels(prom: PromGateway, kind: str, instances: list[str], key: str) -> dict[str, str]:
+     lab = Q[kind][key + "_label"]
+-    return {r["metric"].get("instance", ""): r["metric"].get(lab, "") for r in prom.query(_q(kind, key, instances))}
++    q = _q(kind, key, instances)
++    if key == "name":            # last known name, so a server that stops reporting keeps its name
++        q = f"last_over_time({q}[1d])"
++    return {r["metric"].get("instance", ""): r["metric"].get(lab, "") for r in prom.query(q)}
+ 
+ 
+ def list_servers(db: Session, prom: PromGateway) -> list[dict]:
+diff -ruN -x '*.gif' b27/backend/app/services/brand.py b28/backend/app/services/brand.py
+--- b27/backend/app/services/brand.py	1970-01-01 00:00:00.000000000 +0000
++++ b28/backend/app/services/brand.py	2026-11-27 13:48:57.698226662 +0000
+@@ -0,0 +1,72 @@
++"""Logo and heartbeat animations embedded in the emails (as inline images, cid:...).
++
++Looked up in ASSETS_DIR (default /opt/modern-algos-heartbeat-platform/assets, filled by the upgrade from
++/opt/modern-algos-assets or from the existing heartbeat notifier), then /opt/modern-algos-assets.
++The other animations (alerts, back to normal, server down, report) are built into the platform
++(app/assets/email, made by deploy/tools/make_email_animations.py in the same style); a file with the same
++name in ASSETS_DIR replaces the built-in one.
++Missing files are simply left out: the email then shows the text logo and no animation.
++"""
++from __future__ import annotations
++
++import base64
++import os
++
++from app.core.config import get_settings
++
++FILES = {"ma-logo": ("modern-algos-logo.png", "png"),
++         "ma-hb-ok": ("heartbeat-ok.gif", "gif"),
++         "ma-hb-missing": ("heartbeat-missing.gif", "gif"),
++         "ma-alert-warning": ("alert-warning.gif", "gif"),
++         "ma-alert-critical": ("alert-critical.gif", "gif"),
++         "ma-alert-resolved": ("alert-resolved.gif", "gif"),
++         "ma-server-down": ("server-down.gif", "gif"),
++         "ma-report": ("report.gif", "gif")}
++BUILT_IN = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assets", "email")
++_cache: dict[str, tuple[float, bytes]] = {}
++
++
++def _dirs() -> list[str]:
++    return [get_settings().assets_dir, "/opt/modern-algos-assets", BUILT_IN]
++
++
++def image(cid: str) -> tuple[bytes, str] | None:
++    name, subtype = FILES[cid]
++    for d in _dirs():
++        path = os.path.join(d, name)
++        try:
++            mtime = os.path.getmtime(path)
++        except OSError:
++            continue
++        hit = _cache.get(path)
++        if hit is None or hit[0] != mtime:
++            try:
++                with open(path, "rb") as fh:
++                    hit = (mtime, fh.read())
++            except OSError:
++                continue
++            _cache[path] = hit
++        return hit[1], subtype
++    return None
++
++
++def has(cid: str) -> bool:
++    return image(cid) is not None
++
++
++def used_in(html: str) -> list[tuple[str, bytes, str]]:
++    """(cid, bytes, subtype) of every brand image the HTML refers to and that exists."""
++    out = []
++    for cid in FILES:
++        if f"cid:{cid}" in html:
++            img = image(cid)
++            if img:
++                out.append((cid, img[0], img[1]))
++    return out
++
++
++def inline_for_preview(html: str) -> str:
++    """For the in-platform preview: cid: references become data: URLs (the email itself uses cid)."""
++    for cid, data, subtype in used_in(html):
++        html = html.replace(f"cid:{cid}", f"data:image/{subtype};base64,{base64.b64encode(data).decode()}")
++    return html
+diff -ruN -x '*.gif' b27/backend/app/services/email_templates.py b28/backend/app/services/email_templates.py
+--- b27/backend/app/services/email_templates.py	2026-11-27 11:43:39.952751291 +0000
++++ b28/backend/app/services/email_templates.py	2026-11-27 13:48:57.698235589 +0000
+@@ -1,26 +1,57 @@
+-"""Email layouts for alerts, recovery messages and the Server Health reports.
++"""Email layouts: heartbeat MISSING / RESTORED, resource alerts, back-to-normal, reports, test.
+ 
+-All in one place so the layout can be changed to the company's preferred format without touching
+-the monitoring logic. Inline styles only (mail programs ignore <style> blocks); widths fit phones.
++All emails use the Modern Algos layout of the existing heartbeat notifier: logo header, coloured bar,
++navy banner with the broker name, status pill, three key figures, an "Incident details" table, a
++highlighted box, "Recommended checks" and the footer. Inline styles only (mail programs ignore
++<style>), 600 px wide, works on phones. Images are referenced as cid:ma-logo / cid:ma-hb-ok /
++cid:ma-hb-missing and attached by notify.send_mail when the files exist (see brand.py).
+ """
+ from __future__ import annotations
+ 
++import re
+ from datetime import datetime
+-from html import escape
++from html import escape as e
+ from zoneinfo import ZoneInfo
+ 
+-NAVY, INK, MUTED, LINE, BG = "#0c2340", "#1b2533", "#5d6b7e", "#dfe5ee", "#f4f6f9"
+-LEVEL = {"OK": ("#14804a", "#e3f5ea", "OK"), "WARNING": ("#9a6200", "#fff3d6", "WARNING"),
+-         "CRITICAL": ("#b3261e", "#fde7e6", "CRITICAL"), "RESOLVED": ("#14804a", "#e3f5ea", "RESOLVED"),
+-         "DOWN": ("#b3261e", "#fde7e6", "DOWN"), "UP": ("#14804a", "#e3f5ea", "UP")}
++from app.services import brand
++
++RED, GREEN, AMBER, NAVY = "#b42318", "#1f6f43", "#b54708", "#0b2a4a"
++TINT = {RED: "#fef3f2", GREEN: "#ecfdf3", AMBER: "#fffaeb", NAVY: "#eef4fb"}
++INK, MUTED, LINE = "#101828", "#667085", "#eaecf0"
++LEVEL_COLOUR = {"CRITICAL": RED, "WARNING": AMBER, "OK": GREEN, "RESOLVED": GREEN, "DOWN": RED, "UP": GREEN}
+ METRIC = {"cpu": "CPU", "memory": "Memory (RAM)", "pagefile": "Page file", "cache": "Cache memory",
+           "disk": "Disk", "status": "Server status"}
++CHECKS = {
++    "cpu": ["Find the processes using the most CPU (Task Manager → Details, sort by CPU).",
++            "Check whether an application is stuck in a loop or processing a backlog.",
++            "If the load is expected, plan more CPU for this server."],
++    "memory": ["Find the processes using the most memory (Task Manager → Details, sort by Memory).",
++               "Check for an application whose memory keeps growing, and restart it in a quiet period.",
++               "If the usage is expected, plan more RAM for this server."],
++    "pagefile": ["High page file use means the server is short of memory: check the memory usage too.",
++                 "Find the processes using the most memory and restart any that keep growing."],
++    "cache": ["Cache memory is normally released when applications need it; check the available memory.",
++              "If applications are slow, check the disk activity and the memory usage."],
++    "disk": ["Delete or archive old log files, dumps and temporary files on this drive.",
++             "Check which folders grew recently (e.g. application logs, Elasticsearch data, backups).",
++             "If the data is needed, extend the volume before it fills up."],
++    "status": ["Check that the server is running and reachable on the network.",
++               "Check that the windows_exporter service is started on the server (port 9182).",
++               "Check that Prometheus can still reach the server (security group / firewall)."],
++}
+ 
+ 
+-def fmt_time(t: datetime | None, tz: str) -> str:
++# ----------------------------------------------------------------- helpers
++def fmt_time(t: datetime | None, tz: str, seconds: bool = True) -> str:
+     if t is None:
+-        return "—"
+-    return t.astimezone(ZoneInfo(tz)).strftime("%d %b %Y, %H:%M IST" if tz == "Asia/Kolkata" else "%d %b %Y, %H:%M %Z")
++        return "never"
++    local = t.astimezone(ZoneInfo(tz))
++    zone = "IST" if tz in ("Asia/Kolkata", "Asia/Calcutta") else local.strftime("%Z")
++    return local.strftime("%d %b %Y, %I:%M:%S %p " if seconds else "%d %b %Y, %I:%M %p ") + zone
++
++
++def fmt_clock(t: datetime | None, tz: str) -> str:
++    return t.astimezone(ZoneInfo(tz)).strftime("%I:%M:%S %p") if t else "never"
+ 
+ 
+ def fmt_pct(v: float | None) -> str:
+@@ -37,88 +68,191 @@
+     return "—"
+ 
+ 
+-def fmt_duration(seconds: float | None) -> str:
++def human(seconds: float | None) -> str:
++    """Same style as the heartbeat notifier: 1h 4m 9s."""
+     if seconds is None:
+         return "—"
+-    s = int(seconds)
+-    d, h, m = s // 86400, (s % 86400) // 3600, (s % 3600) // 60
+-    return f"{d} d {h} h" if d else f"{h} h {m} min" if h else f"{m} min"
+-
+-
+-def pill(level: str) -> str:
+-    fg, bg, label = LEVEL.get(level, LEVEL["OK"])
+-    return (f'<span style="display:inline-block;padding:3px 10px;border-radius:6px;background:{bg};color:{fg};'
+-            f'font-weight:700;font-size:12px;letter-spacing:.04em">{escape(label)}</span>')
+-
+-
+-def pct_cell(v: float | None, warn: float, crit: float) -> str:
+-    color = INK if v is None else "#b3261e" if v >= crit else "#9a6200" if v >= warn else "#14804a"
+-    return f'<span style="color:{color};font-weight:700">{fmt_pct(v)}</span>'
+-
+-
+-def frame(title: str, subtitle: str, body: str, footer: str) -> str:
+-    return f"""<!doctype html><html><body style="margin:0;padding:0;background:{BG}">
+-<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:{BG};padding:18px 8px">
+-<tr><td align="center">
+-<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:720px;background:#ffffff;border:1px solid {LINE};border-radius:10px;font-family:Segoe UI,Arial,sans-serif;color:{INK}">
+-<tr><td style="background:{NAVY};color:#ffffff;padding:16px 22px;border-radius:10px 10px 0 0">
+-<div style="font-size:12px;letter-spacing:.12em;text-transform:uppercase;opacity:.8">Modern Algos · Heartbeat &amp; Server Health</div>
+-<div style="font-size:20px;font-weight:700;margin-top:4px">{escape(title)}</div>
+-<div style="font-size:13px;opacity:.85;margin-top:2px">{escape(subtitle)}</div></td></tr>
+-<tr><td style="padding:18px 22px">{body}</td></tr>
+-<tr><td style="padding:12px 22px;border-top:1px solid {LINE};font-size:12px;color:{MUTED}">{footer}</td></tr>
+-</table></td></tr></table></body></html>"""
++    s = int(max(0, seconds))
++    h, rem = divmod(s, 3600)
++    m, s = divmod(rem, 60)
++    return (f"{h}h " if h else "") + (f"{m}m " if h or m else "") + f"{s}s"
+ 
+ 
+-def kv_table(rows: list[tuple[str, str]]) -> str:
+-    cells = "".join(f'<tr><td style="padding:6px 0;color:{MUTED};width:170px;vertical-align:top">{escape(k)}</td>'
+-                    f'<td style="padding:6px 0;font-weight:600">{v}</td></tr>' for k, v in rows)
+-    return f'<table role="presentation" cellpadding="0" cellspacing="0" style="width:100%;font-size:14px">{cells}</table>'
++fmt_duration = human
+ 
+ 
+-def grid(headers: list[str], rows: list[list[str]], align_right: set[int] | None = None) -> str:
+-    align_right = align_right or set()
+-    th = "".join(f'<th style="text-align:{"right" if i in align_right else "left"};padding:8px 10px;font-size:12px;'
+-                 f'color:{MUTED};background:{BG};border-bottom:1px solid {LINE}">{escape(h)}</th>' for i, h in enumerate(headers))
+-    tr = "".join("<tr>" + "".join(
+-        f'<td style="padding:8px 10px;border-bottom:1px solid {LINE};font-size:13px;'
+-        f'text-align:{"right" if i in align_right else "left"};vertical-align:top">{c}</td>' for i, c in enumerate(r)) + "</tr>"
+-        for r in rows)
+-    return (f'<table role="presentation" cellpadding="0" cellspacing="0" style="width:100%;border-collapse:collapse;'
+-            f'border:1px solid {LINE}">{th and "<tr>" + th + "</tr>"}{tr}</table>')
++def _plain(v: str) -> str:
++    return re.sub(r"<[^>]+>", "", str(v)).replace("&amp;", "&").replace("&nbsp;", " ")
++
++
++def _pct_colour(v: float | None, warn: float, crit: float) -> str:
++    return INK if v is None else RED if v >= crit else AMBER if v >= warn else GREEN
+ 
+ 
+-FOOTER = ("Sent automatically by the Modern Algos Heartbeat &amp; Server Health platform. "
+-          "Open the platform → Server Health for live values and charts.")
++# ------------------------------------------------------------------ layout
++def layout(*, colour: str, section: str, title: str, subtitle: str, pill: str, summary: str,
++           pulse: str | None, kpis: list[tuple[str, str]], details_title: str, details: list[tuple[str, str]],
++           highlight: tuple[str, str] | None, checks: list[str], checks_title: str, footer: str,
++           extra_html: str = "", kpi_colours: list[str] | None = None) -> str:
++    """The Modern Algos email. Values in `details` and `kpis` are plain text (escaped here)."""
++    tint = TINT.get(colour, "#f2f4f7")
++    logo = ('<img src="cid:ma-logo" width="200" height="41" alt="Modern Algos" '
++            'style="display:block;width:200px;height:41px;border:0">' if brand.has("ma-logo")
++            else f'<span style="color:{NAVY};font-size:20px;font-weight:800">MODERN ALGOS</span>')
++    pulse_html = ""
++    if pulse and brand.has(pulse):
++        pulse_html = (f'<td width="190" valign="middle" align="right" style="padding-left:12px">'
++                      f'<img src="cid:{pulse}" width="180" height="90" alt="" '
++                      f'style="display:block;width:180px;height:90px;border:0;border-radius:8px"></td>')
++    n = len(kpis)
++    kpi_html = "".join(
++        f'<td width="{100 // n}%" style="padding:14px 12px;background:{tint};border-radius:8px;text-align:center">'
++        f'<div style="font-size:10px;letter-spacing:.8px;color:{MUTED};text-transform:uppercase">{e(k)}</div>'
++        f'<div style="font-size:16px;font-weight:700;color:{(kpi_colours[i] if kpi_colours else colour if i == 0 else INK)};margin-top:4px">{e(v)}</div></td>'
++        + ('<td width="10">&nbsp;</td>' if i < n - 1 else '')
++        for i, (k, v) in enumerate(kpis))
++    table = "".join(
++        f'<tr><td style="padding:10px 14px;background:{"#f9fafb" if i % 2 == 0 else "#ffffff"};color:#475467;font-size:13px;width:40%;border-bottom:1px solid {LINE}">{e(k)}</td>'
++        f'<td style="padding:10px 14px;background:{"#f9fafb" if i % 2 == 0 else "#ffffff"};color:{INK};font-size:13px;font-weight:600;border-bottom:1px solid {LINE}">{e(str(v))}</td></tr>'
++        for i, (k, v) in enumerate(details))
++    items = "".join(
++        f'<tr><td width="26" valign="top" style="padding:5px 0"><div style="width:20px;height:20px;line-height:20px;border-radius:10px;background:{colour};color:#ffffff;font-size:11px;font-weight:700;text-align:center">{i}</div></td>'
++        f'<td style="padding:5px 0 5px 8px;color:#344054;font-size:13px;line-height:20px">{e(c)}</td></tr>'
++        for i, c in enumerate(checks, 1))
++    hl = ""
++    if highlight:
++        hl = f"""<tr><td style="padding:20px 28px 0">
++  <table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr>
++  <td style="background:#f8fafc;border-left:4px solid {colour};border-radius:6px;padding:12px 16px">
++    <div style="font-size:11px;letter-spacing:.8px;color:{MUTED};text-transform:uppercase">{e(highlight[0])}</div>
++    <div style="font-family:Consolas,'Courier New',monospace;font-size:13px;color:{INK};margin-top:6px">{e(highlight[1])}</div>
++  </td></tr></table></td></tr>"""
++    details_html = ""
++    if details:
++        details_html = f"""<tr><td style="padding:20px 28px 8px;font-size:15px;font-weight:700;color:{INK}">{e(details_title)}</td></tr>
++<tr><td style="padding:0 28px"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border:1px solid {LINE};border-radius:8px;overflow:hidden">{table}</table></td></tr>"""
++    checks_html = ""
++    if checks:
++        checks_html = f"""<tr><td style="padding:22px 28px 6px;font-size:15px;font-weight:700;color:{INK}">{e(checks_title)}</td></tr>
++<tr><td style="padding:0 28px 24px"><table role="presentation" cellpadding="0" cellspacing="0">{items}</table></td></tr>"""
++    else:
++        checks_html = '<tr><td style="padding:0 0 24px"></td></tr>'
++    return f"""<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"></head>
++<body style="margin:0;padding:0;background:#eef2f7;font-family:'Segoe UI',Roboto,Arial,sans-serif">
++<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#eef2f7"><tr><td align="center" style="padding:28px 12px">
++<table role="presentation" width="600" cellpadding="0" cellspacing="0" style="width:100%;max-width:600px;background:#ffffff;border-radius:12px;overflow:hidden;border:1px solid #e4e7ec">
++<tr><td style="padding:20px 28px">
++  <table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr>
++    <td valign="middle">{logo}</td>
++    <td valign="middle" align="right" style="font-size:10px;letter-spacing:1.2px;color:{MUTED};text-transform:uppercase">{section}</td>
++  </tr></table></td></tr>
++<tr><td style="height:4px;background:{colour};font-size:0;line-height:0">&nbsp;</td></tr>
++<tr><td style="background:{NAVY};padding:24px 28px 26px">
++  <table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr>
++  <td valign="middle">
++  <div style="font-size:30px;font-weight:800;letter-spacing:1px;color:#ffffff;line-height:34px">{e(title.upper())}</div>
++  <div style="font-size:19px;font-weight:600;color:#cfe0f2;margin:6px 0 14px">{e(subtitle)}</div>
++  <span style="display:inline-block;background:{colour};color:#ffffff;font-size:11px;font-weight:700;letter-spacing:.8px;padding:6px 12px;border-radius:14px">&#9679;&nbsp; {e(pill)}</span>
++  <div style="font-size:14px;color:#d0dbe7;margin-top:14px;line-height:20px">{e(summary)}</div></td>
++  {pulse_html}
++  </tr></table></td></tr>
++<tr><td style="padding:22px 28px 6px"><table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr>{kpi_html}</tr></table></td></tr>
++{details_html}
++{hl}
++{extra_html}
++{checks_html}
++<tr><td style="padding:16px 28px;background:#f9fafb;border-top:1px solid {LINE};font-size:11px;color:{MUTED};line-height:17px">
++  {footer}</td></tr>
++</table></td></tr></table></body></html>"""
++
++
++def _footer(what: str, now: datetime, tz: str) -> str:
++    return f"Automated {e(what)} generated by the Modern Algos monitoring service.<br>Sent {e(fmt_time(now, tz))}"
++
++
++def _text(head: list[str], details: list[tuple[str, str]], highlight: tuple[str, str] | None, checks: list[str],
++          checks_title: str = "Recommended checks") -> str:
++    out = head + [""] + [f"{k}: {_plain(v)}" for k, v in details]
++    if highlight:
++        out += ["", f"{highlight[0]}: {highlight[1]}"]
++    if checks:
++        out += ["", f"{checks_title}:"] + [f"- {c}" for c in checks]
++    return "\n".join(out)
++
++
++# --------------------------------------------------------------- heartbeat
++def heartbeat_email(*, down: bool, broker: str, app: str, last_hb: datetime | None, down_for: float, timeout: int,
++                    index: str | None, host: str | None, message: str, now: datetime, tz: str) -> tuple[str, str, str]:
++    """Same content as the existing heartbeat notifier (subject, banner, figures, details, checks)."""
++    colour = RED if down else GREEN
++    label = "HEARTBEAT MISSING" if down else "HEARTBEAT RESTORED"
++    banner = "APPLICATION HEARTBEAT MISSING" if down else "APPLICATION RECOVERED"
++    subject = f"[{broker}] [{label}] {app}"
++    if down:
++        summary = f"No new heartbeat has been received for {int(down_for)} seconds."
++        latest = f'No "{message}" received since {fmt_time(last_hb, tz)}'
++        checks = ["Confirm the application process is running.",
++                  "Check the application's latest logs and log-forwarding pipeline.",
++                  "Verify Elasticsearch connectivity and index ingestion."]
++    else:
++        summary = "New application activity has resumed. The application is considered healthy again."
++        latest = message
++        checks = ["Confirm the application continues to produce logs.",
++                  "Review the incident period if any operations failed."]
++    details = [("Project", broker), ("Application", app), ("Status", "MISSING" if down else "HEALTHY"),
++               ("Detected at", fmt_time(now, tz)), ("Last activity", fmt_time(last_hb, tz)),
++               ("Timeout", f"{timeout} seconds"), ("Elasticsearch index", index or "-"), ("Host", host or "-")]
++    if not down:
++        details.append(("Was down for", human(down_for)))
++    kpis = [("Status", "MISSING" if down else "HEALTHY"), ("Silent for" if down else "Was down for", human(down_for)),
++            ("Last heartbeat", fmt_clock(last_hb, tz))]
++    html = layout(colour=colour, section="Heartbeat<br>Monitoring", title=broker, subtitle=app,
++                  pill="HEARTBEAT MISSING" if down else "RECOVERED", summary=summary,
++                  pulse="ma-hb-missing" if down else "ma-hb-ok", kpis=kpis, details_title="Incident details",
++                  details=details, highlight=("Latest log message", latest), checks=checks,
++                  checks_title="Recommended checks", footer=_footer(f"{broker} heartbeat notification", now, tz))
++    text = _text([banner, f"{broker} - {app}", summary], details, ("Latest log message", latest), checks)
++    return subject, html, text
+ 
+ 
+ # ------------------------------------------------------------------ alerts
+ def alert_email(*, level: str, server: str, host_name: str | None, broker: str | None, metric: str,
+                 item: str | None, value: float | None, threshold: float, above_since: datetime | None,
+-                peak: float | None, now: datetime, tz: str, reminder: bool, extra: list[tuple[str, str]]) -> tuple[str, str, str]:
++                peak: float | None, now: datetime, tz: str, reminder: bool,
++                extra: list[tuple[str, str]]) -> tuple[str, str, str]:
+     what = METRIC.get(metric, metric) + (f" {item}" if item else "")
+     is_status = metric == "status"
+-    head = f"{server}: {'not reporting' if is_status else f'{what} at {fmt_pct(value)}'}"
+-    subject = f"[{level}]{' Reminder:' if reminder else ''} {head}" + (f" ({broker})" if broker else "")
+-    rows = [("Status", pill(level)), ("Server", escape(server) + (f' <span style="color:{MUTED};font-weight:400">({escape(host_name)})</span>' if host_name and host_name != server else "")),
+-            ("Broker", escape(broker or "Not linked to a broker"))]
++    colour = RED if level == "CRITICAL" else AMBER
++    project = broker or "Server Health"
++    tag = "SERVER NOT REPORTING" if is_status else f"{level} {what.upper()} {fmt_pct(value)}"
++    subject = f"[{project}] [{'SERVER DOWN' if is_status else 'RESOURCE ' + level}]{' [REMINDER]' if reminder else ''} " \
++              f"{server}" + ("" if is_status else f" - {what} {fmt_pct(value)}")
++    held = (now - above_since).total_seconds() if above_since else None
+     if is_status:
+-        rows += [("Problem", "Prometheus cannot reach this server's exporter"),
+-                 ("Not reporting since", fmt_time(above_since, tz))]
++        summary = f"Prometheus has not been able to read this server for {human(held)}."
++        kpis = [("Status", "NOT REPORTING"), ("Silent for", human(held)), ("Since", fmt_clock(above_since, tz))]
++        details = [("Project", project), ("Server", server), ("Host", host_name if host_name and host_name != server else "-"), ("Status", "NOT REPORTING"),
++                   ("Not reporting since", fmt_time(above_since, tz)), ("Detected at", fmt_time(now, tz))]
++        highlight = ("Problem", "Prometheus cannot reach this server's exporter (windows_exporter).")
+     else:
+-        rows += [("Resource", escape(what)), ("Current usage", f'<span style="font-size:18px">{fmt_pct(value)}</span>'),
+-                 ("Threshold", f"{threshold:.0f}%"), ("Above threshold since", fmt_time(above_since, tz)),
+-                 ("Highest so far", fmt_pct(peak))]
+-    rows += extra
+-    rows.append(("Time of this message", fmt_time(now, tz)))
+-    advice = ("Check that the server is running and that windows_exporter is started." if is_status else
+-              "Please check the server and free up or add capacity before it affects the applications.")
+-    body = kv_table(rows) + f'<p style="margin:16px 0 0;font-size:14px">{escape(advice)}</p>'
+-    if reminder:
+-        body = f'<p style="margin:0 0 12px;font-size:14px;color:{MUTED}">Reminder: this is still above the threshold.</p>' + body
+-    title = ("Reminder: " if reminder else "") + ("Server not reporting" if is_status else f"{what} above {threshold:.0f}%")
+-    html = frame(title, f"{server} · {broker or 'not linked to a broker'}", body, FOOTER)
+-    text = "\n".join([subject, ""] + [f"{k}: {_plain(v)}" for k, v in rows] + ["", advice])
++        summary = (f"{what} has been above {threshold:.0f}% for {human(held)}." if not reminder else
++                   f"Reminder: {what} is still above {threshold:.0f}% ({human(held)} so far).")
++        kpis = [("Status", level), ("Current usage", fmt_pct(value)), ("Above for", human(held))]
++        details = [("Project", project), ("Server", server), ("Host", host_name if host_name and host_name != server else "-"), ("Resource", what),
++                   ("Current usage", fmt_pct(value)), ("Threshold", f"{threshold:.0f}%"),
++                   ("Above threshold since", fmt_time(above_since, tz)), ("Highest so far", fmt_pct(peak)),
++                   ("Detected at", fmt_time(now, tz))]
++        highlight = (extra[0][0], extra[0][1]) if extra else ("Current reading", f"{what} at {fmt_pct(value)}")
++        details += [(k, v) for k, v in extra[1:]]
++    if not broker:
++        details[0] = ("Project", "Not linked to a broker")
++    checks = CHECKS.get(metric, [])
++    html = layout(colour=colour, section="Server Health<br>Monitoring", title=project, subtitle=server, pill=tag,
++                  summary=summary, pulse="ma-server-down" if is_status else "ma-alert-critical" if level == "CRITICAL" else "ma-alert-warning", kpis=kpis, details_title="Incident details", details=details,
++                  highlight=highlight, checks=checks, checks_title="Recommended checks",
++                  footer=_footer(f"{project} server health alert", now, tz))
++    text = _text([("REMINDER: " if reminder else "") + ("SERVER NOT REPORTING" if is_status else f"RESOURCE {level}"),
++                  f"{project} - {server}", summary], details, highlight, checks)
+     return subject, html, text
+ 
+ 
+@@ -127,65 +261,96 @@
+                    now: datetime, tz: str) -> tuple[str, str, str]:
+     what = METRIC.get(metric, metric) + (f" {item}" if item else "")
+     is_status = metric == "status"
+-    subject = f"[RESOLVED] {server}: {'reporting again' if is_status else f'{what} back to {fmt_pct(value)}'}" + (f" ({broker})" if broker else "")
+-    duration = (now - fired_at).total_seconds() if fired_at else None
+-    rows = [("Status", pill("RESOLVED")), ("Server", escape(server)), ("Broker", escape(broker or "Not linked to a broker")),
+-            ("Resource", escape(what))]
++    project = broker or "Server Health"
++    subject = f"[{project}] [RESOLVED] {server}" + (" - reporting again" if is_status else f" - {what} back to {fmt_pct(value)}")
++    lasted = (now - fired_at).total_seconds() if fired_at else None
++    summary = ("The server is reporting to Prometheus again." if is_status else
++               f"{what} is back below the threshold. No action is needed.")
++    kpis = [("Status", "BACK TO NORMAL"), ("Lasted", human(lasted)),
++            ("Now" if not is_status else "Back at", fmt_pct(value) if not is_status else fmt_clock(now, tz))]
++    details = [("Project", project if broker else "Not linked to a broker"), ("Server", server),
++               ("Host", host_name if host_name and host_name != server else "-"), ("Resource", what)]
+     if not is_status:
+-        rows += [("Current usage", fmt_pct(value)), ("Threshold", f"{threshold:.0f}%"), ("Highest", fmt_pct(peak))]
+-    rows += [("Alert raised", fmt_time(fired_at, tz)), ("Back to normal", fmt_time(now, tz)), ("Duration", fmt_duration(duration))]
+-    html = frame("Back to normal", f"{server} · {what}", kv_table(rows), FOOTER)
+-    text = "\n".join([subject, ""] + [f"{k}: {_plain(v)}" for k, v in rows])
+-    return subject, html, text
++        details += [("Current usage", fmt_pct(value)), ("Threshold", f"{threshold:.0f}%"), ("Highest", fmt_pct(peak))]
++    details += [("Alert raised", fmt_time(fired_at, tz)), ("Back to normal", fmt_time(now, tz)), ("Lasted", human(lasted))]
++    checks = ["Review the period if any application was slow or failed."]
++    html = layout(colour=GREEN, section="Server Health<br>Monitoring", title=project, subtitle=server,
++                  pill="BACK TO NORMAL", summary=summary, pulse="ma-hb-ok" if is_status else "ma-alert-resolved", kpis=kpis, details_title="Incident details",
++                  details=details, highlight=None, checks=checks, checks_title="Recommended checks",
++                  footer=_footer(f"{project} server health notification", now, tz))
++    return subject, html, _text(["BACK TO NORMAL", f"{project} - {server}", summary], details, None, checks)
+ 
+ 
+ # ----------------------------------------------------------------- reports
++def _grid(headers: list[str], rows: list[list[str]], right: set[int] | None = None) -> str:
++    right = right or set()
++    th = "".join(f'<td style="padding:9px 10px;background:#f9fafb;color:#475467;font-size:11px;letter-spacing:.5px;'
++                 f'text-transform:uppercase;border-bottom:1px solid {LINE};text-align:{"right" if i in right else "left"}">{e(h)}</td>'
++                 for i, h in enumerate(headers))
++    tr = "".join("<tr>" + "".join(
++        f'<td style="padding:9px 10px;border-bottom:1px solid {LINE};font-size:12.5px;color:{INK};vertical-align:top;'
++        f'text-align:{"right" if i in right else "left"}">{c}</td>' for i, c in enumerate(r)) + "</tr>" for r in rows)
++    return (f'<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
++            f'style="border:1px solid {LINE};border-radius:8px;overflow:hidden"><tr>{th}</tr>{tr}</table>')
++
++
++def _section(title: str, inner: str) -> str:
++    return (f'<tr><td style="padding:20px 28px 8px;font-size:15px;font-weight:700;color:{INK}">{e(title)}</td></tr>'
++            f'<tr><td style="padding:0 28px">{inner}</td></tr>')
++
++
++def _dot(ok: bool) -> str:
++    c = GREEN if ok else RED
++    return f'<span style="color:{c};font-weight:700">&#9679; {"UP" if ok else "DOWN"}</span>'
++
++
+ def report_email(*, label: str, audience_name: str, now: datetime, tz: str, servers: list[dict],
+                  brokers: list[dict], warn: float, crit: float, open_alerts: int) -> tuple[str, str, str]:
+     up = sum(1 for s in servers if s.get("up"))
+     apps_total = sum(b["total"] for b in brokers)
+     apps_down = sum(b["down"] for b in brokers)
+     date = now.astimezone(ZoneInfo(tz)).strftime("%d %b %Y")
+-    subject = f"Server Health Report – {label}, {date} – {audience_name}"
+-
+-    def chip(value: str, caption: str, color: str) -> str:
+-        return (f'<td style="padding:10px 12px;border:1px solid {LINE};border-radius:8px;text-align:center">'
+-                f'<div style="font-size:22px;font-weight:700;color:{color}">{value}</div>'
+-                f'<div style="font-size:12px;color:{MUTED}">{escape(caption)}</div></td>')
+-    summary = ('<table role="presentation" cellpadding="0" cellspacing="6" style="width:100%"><tr>'
+-               + chip(f"{up}/{len(servers)}", "Servers up", "#14804a" if up == len(servers) else "#b3261e")
+-               + chip(f"{apps_total - apps_down}/{apps_total}", "Applications up", "#14804a" if not apps_down else "#b3261e")
+-               + chip(str(open_alerts), "Open resource alerts", "#b3261e" if open_alerts else "#14804a")
+-               + "</tr></table>")
+-    parts = [summary]
++    subject = f"[{audience_name}] [SERVER HEALTH REPORT] {label}, {date}"
++    bad = (servers and up < len(servers)) or apps_down or open_alerts
++    colour = RED if bad else GREEN
++    summary = ("Everything is running and all resources are below the threshold." if not bad else
++               "Some servers, applications or resources need attention — see below.")
++    kpis = [("Servers up", f"{up}/{len(servers)}" if servers else "—"),
++            ("Applications up", f"{apps_total - apps_down}/{apps_total}" if apps_total else "—"),
++            ("Open resource alerts", str(open_alerts))]
++    parts = []
+     if servers:
+         rows = []
+         for s in servers:
+-            drives = ", ".join(f'{escape(d["name"])} {pct_cell(d.get("used_pct"), 80 if warn < 80 else warn, crit)}'
+-                               for d in s.get("disks", [])) or "—"
++            mem = s.get("memory") or {}
++            drives = "<br>".join(f'{e(d["name"])} <span style="color:{_pct_colour(d.get("used_pct"), warn, crit)};font-weight:700">'
++                                 f'{fmt_pct(d.get("used_pct"))}</span>' for d in s.get("disks", [])) or "—"
+             rows.append([
+-                f'<b>{escape(s["name"])}</b>' + (f'<br><span style="color:{MUTED};font-size:12px">{escape(s.get("broker_name") or "")}</span>' if s.get("broker_name") else ""),
+-                pill("UP" if s.get("up") else "DOWN"),
+-                pct_cell(s.get("cpu_pct"), warn, crit),
+-                pct_cell((s.get("memory") or {}).get("used_pct"), warn, crit) + f'<br><span style="color:{MUTED};font-size:12px">{fmt_bytes((s.get("memory") or {}).get("available_bytes"))} free</span>',
+-                drives,
+-                pct_cell((s.get("swap") or {}).get("used_pct"), warn, crit),
+-                f'{_rate((s.get("network") or {}).get("in_bytes_per_s"))} ↓<br>{_rate((s.get("network") or {}).get("out_bytes_per_s"))} ↑',
+-                fmt_duration(s.get("uptime_seconds")),
+-            ])
+-        parts.append(f'<h3 style="font-size:15px;margin:20px 0 8px">Servers</h3>' +
+-                     grid(["Server", "Status", "CPU", "Memory", "Disks", "Page file", "Network", "Uptime"], rows))
++                f'<b>{e(s["name"])}</b>' + (f'<br><span style="color:{MUTED};font-size:11.5px">{e(s.get("broker_name") or "")}</span>' if s.get("broker_name") else ""),
++                _dot(bool(s.get("up"))),
++                f'<span style="color:{_pct_colour(s.get("cpu_pct"), warn, crit)};font-weight:700">{fmt_pct(s.get("cpu_pct"))}</span>',
++                f'<span style="color:{_pct_colour(mem.get("used_pct"), warn, crit)};font-weight:700">{fmt_pct(mem.get("used_pct"))}</span>'
++                f'<br><span style="color:{MUTED};font-size:11.5px">{fmt_bytes(mem.get("available_bytes"))} free</span>',
++                f'<span style="color:{_pct_colour((s.get("swap") or {}).get("used_pct"), warn, crit)};font-weight:700">{fmt_pct((s.get("swap") or {}).get("used_pct"))}</span>',
++                drives])
++        parts.append(_section("Servers", _grid(["Server", "Status", "CPU", "Memory", "Page file", "Disks"], rows)))
+     else:
+-        parts.append(f'<p style="color:{MUTED};font-size:14px">No servers are linked yet.</p>')
++        parts.append(_section("Servers", f'<div style="color:{MUTED};font-size:13px">No servers are linked yet.</div>'))
+     if brokers:
+         rows = []
+         for b in brokers:
+-            down = ", ".join(escape(a) for a in b["down_apps"][:12]) + (" …" if len(b["down_apps"]) > 12 else "")
+-            rows.append([f'<b>{escape(b["name"])}</b>', str(b["total"]), f'<span style="color:#14804a;font-weight:700">{b["up"]}</span>',
+-                         f'<span style="color:{"#b3261e" if b["down"] else INK};font-weight:700">{b["down"]}</span>', down or "—"])
+-        parts.append(f'<h3 style="font-size:15px;margin:20px 0 8px">Application heartbeats</h3>' +
+-                     grid(["Broker", "Apps", "Up", "Down", "Down applications"], rows, {1, 2, 3}))
+-    html = frame(f"Server Health Report – {label}", f"{audience_name} · {fmt_time(now, tz)}", "".join(parts), FOOTER)
++            down = ", ".join(e(a) for a in b["down_apps"][:12]) + (" …" if len(b["down_apps"]) > 12 else "")
++            rows.append([f'<b>{e(b["name"])}</b>', str(b["total"]), f'<span style="color:{GREEN};font-weight:700">{b["up"]}</span>',
++                         f'<span style="color:{RED if b["down"] else INK};font-weight:700">{b["down"]}</span>', down or "—"])
++        parts.append(_section("Application heartbeats", _grid(["Broker", "Apps", "Up", "Down", "Down applications"], rows, {1, 2, 3})))
++    legend = (f'<tr><td style="padding:10px 28px 0;font-size:11px;color:{MUTED}">Colours: green below {warn:.0f}%, '
++              f'amber from {warn:.0f}%, red from {crit:.0f}%.</td></tr>')
++    html = layout(colour=colour, section="Server Health<br>Report", title=audience_name, subtitle=f"{label} report · {date}",
++                  pill="ALL HEALTHY" if not bad else "NEEDS ATTENTION", summary=summary, pulse="ma-report", kpis=kpis,
++                  details_title="", details=[], highlight=None, checks=[], checks_title="",
++                  footer=_footer("server health report", now, tz), extra_html="".join(parts) + legend,
++                  kpi_colours=[GREEN if up == len(servers) else RED, GREEN if not apps_down else RED,
++                               RED if open_alerts else GREEN])
+     lines = [subject, "", f"Servers up: {up}/{len(servers)}   Applications up: {apps_total - apps_down}/{apps_total}   "
+              f"Open resource alerts: {open_alerts}", ""]
+     for s in servers:
+@@ -199,19 +364,10 @@
+ 
+ 
+ def test_email(sender: str, now: datetime, tz: str) -> tuple[str, str, str]:
+-    subject = "Test email – Heartbeat & Server Health"
+-    body = kv_table([("Result", pill("OK")), ("Sent from", escape(sender)), ("Time", fmt_time(now, tz))]) + \
+-        f'<p style="font-size:14px;margin:14px 0 0">Mail from the platform works. Reports and alerts will arrive like this.</p>'
+-    return subject, frame("Test email", "Mail settings check", body, FOOTER), f"{subject}\nMail from the platform works ({fmt_time(now, tz)})."
+-
+-
+-def _rate(b: float | None) -> str:
+-    if b is None:
+-        return "—"
+-    bits = b * 8
+-    return f"{bits / 1e9:.2f} Gb/s" if bits >= 1e9 else f"{bits / 1e6:.1f} Mb/s" if bits >= 1e6 else f"{bits / 1e3:.0f} kb/s"
+-
+-
+-def _plain(v: str) -> str:
+-    import re
+-    return re.sub(r"<[^>]+>", "", v).replace("&amp;", "&")
++    subject = "[Modern Algos] [TEST] Heartbeat & Server Health email"
++    details = [("Sent from", sender), ("Time", fmt_time(now, tz))]
++    html = layout(colour=GREEN, section="Heartbeat &amp;<br>Server Health", title="Modern Algos", subtitle="Test email",
++                  pill="MAIL WORKS", summary="Mail from the platform works. Heartbeat emails, alerts and reports will look like this.",
++                  pulse="ma-hb-ok", kpis=[("Status", "OK"), ("Sent at", fmt_clock(now, tz))], details_title="Details",
++                  details=details, highlight=None, checks=[], checks_title="", footer=_footer("test email", now, tz))
++    return subject, html, f"{subject}\nMail from the platform works ({fmt_time(now, tz)})."
+diff -ruN -x '*.gif' b27/backend/app/services/notify.py b28/backend/app/services/notify.py
+--- b27/backend/app/services/notify.py	2026-11-27 11:43:39.952572768 +0000
++++ b28/backend/app/services/notify.py	2026-11-27 13:48:57.698217205 +0000
+@@ -14,7 +14,7 @@
+ import smtplib
+ import ssl
+ from email.message import EmailMessage
+-from email.utils import formatdate, make_msgid
++from email.utils import formataddr, formatdate, make_msgid
+ 
+ from sqlalchemy.orm import Session
+ 
+@@ -22,6 +22,7 @@
+ from app.database.base import utcnow
+ from app.integrations.elasticsearch.client import scrub
+ from app.models import Notification
++from app.services import brand
+ from app.services.settings_service import get_setting, split_emails
+ 
+ logger = logging.getLogger("notify")
+@@ -43,12 +44,14 @@
+     s = s or get_settings()
+     msg = EmailMessage()
+     msg["Subject"] = subject
+-    msg["From"] = s.smtp_from
++    msg["From"] = formataddr((s.smtp_from_name, s.smtp_from)) if s.smtp_from_name else s.smtp_from
+     msg["To"] = ", ".join(recipients)
+     msg["Date"] = formatdate(localtime=True)
+     msg["Message-ID"] = make_msgid(domain=(s.smtp_from.split("@")[-1] or "modernalgos"))
+     msg.set_content(text)
+     msg.add_alternative(html, subtype="html")
++    for cid, data, subtype in brand.used_in(html):          # logo / heartbeat animation, shown inline
++        msg.get_payload()[1].add_related(data, maintype="image", subtype=subtype, cid=f"<{cid}>")
+     try:
+         if s.smtp_security == "ssl":
+             server = smtplib.SMTP_SSL(s.smtp_host, s.smtp_port, timeout=s.smtp_timeout_seconds,
+@@ -73,27 +76,75 @@
+         return f"Could not send mail: {text_err[:300]}"
+ 
+ 
+-def admin_recipients(db: Session) -> list[str]:
+-    return list(dict.fromkeys(get_setting(db, "notify.admin_emails") or []))
++def switched_off(db: Session, kind: str, broker_code: str | None) -> bool:
++    """kind: heartbeat | alerts | reports. notify.off = {broker code: "heartbeat,alerts,reports"}."""
++    if not broker_code:
++        return False
++    table = {k.upper(): v for k, v in (get_setting(db, "notify.off") or {}).items()}
++    return kind in [x.strip() for x in table.get(broker_code.upper(), "").split(",")]
++
++
++KINDS = ("heartbeat", "alerts", "reports")
++
++
++def recipient_list(db: Session) -> list[dict]:
++    """Everyone who gets emails: [{email, name, kinds: [heartbeat, alerts, reports], brokers: ["*"] or codes}].
++
++    Kept in `notify.recipients` (Reports & Alerts -> Recipients). Until that list has been saved once, it is
++    built from the older settings: administrators (all brokers, everything) and each broker's contacts."""
++    from app.models import SystemSetting
++    if db.get(SystemSetting, "notify.recipients") is not None:
++        return list(get_setting(db, "notify.recipients") or [])
++    out: dict[str, dict] = {}
++    for e in get_setting(db, "notify.admin_emails") or []:
++        out.setdefault(e.lower(), {"email": e, "name": "", "kinds": list(KINDS), "brokers": ["*"]})
++    for code, emails in (get_setting(db, "notify.broker_emails") or {}).items():
++        for e in split_emails(emails):
++            r = out.setdefault(e.lower(), {"email": e, "name": "", "kinds": list(KINDS), "brokers": []})
++            if "*" not in r["brokers"] and code.upper() not in r["brokers"]:
++                r["brokers"].append(code.upper())
++    return list(out.values())
++
++
++def recipients_for(db: Session, kind: str, broker_code: str | None, mode: str = "event") -> list[str]:
++    """Addresses for one email.
++    mode "event" (heartbeat / alert about a broker): everyone for all brokers + that broker's recipients;
++    mode "combined" (the all-brokers report): everyone for all brokers;
++    mode "broker" (one broker's report): that broker's own recipients."""
++    code = (broker_code or "").upper()
++    own, every_list = [], []
++    for r in recipient_list(db):
++        if kind not in (r.get("kinds") or []):
++            continue
++        brokers = [b.upper() for b in r.get("brokers") or []]
++        every = "*" in brokers
++        if mode == "combined" and every:
++            every_list.append(r["email"])
++        elif mode == "broker" and code and code in brokers:
++            own.append(r["email"])
++        elif mode == "event" and (every or (code and code in brokers)):
++            (every_list if every else own).append(r["email"])
++    return list(dict.fromkeys(own + every_list))          # the broker's own contacts first
+ 
+ 
+-def broker_recipients(db: Session, broker_code: str | None) -> list[str]:
+-    if not broker_code:
+-        return []
+-    table = {k.upper(): v for k, v in (get_setting(db, "notify.broker_emails") or {}).items()}
+-    return split_emails(table.get(broker_code.upper(), ""))
++def admin_recipients(db: Session) -> list[str]:
++    """Everyone who receives emails for all brokers (used for the test email)."""
++    return list(dict.fromkeys(r["email"] for r in recipient_list(db) if "*" in (r.get("brokers") or [])))
+ 
+ 
+ def deliver(db: Session, *, kind: str, subject: str, html: str, text: str, recipients: list[str],
+             broker_code: str | None = None, audience: str = "ADMIN", severity: str | None = None,
+-            details: dict | None = None) -> Notification:
++            details: dict | None = None, switched_off: bool = False) -> Notification:
+     """Record the notification and try to send it now. Never raises for mail problems."""
+     recipients = list(dict.fromkeys(r for r in recipients if r))
+     n = Notification(kind=kind, severity=severity, broker_code=broker_code, audience=audience, subject=subject[:255],
+                      body_html=html, body_text=text, recipients=recipients, details=details or {},
+                      created_at=utcnow(), status="PENDING")
+     db.add(n)
+-    if not recipients:
++    if switched_off:
++        n.status = "SWITCHED_OFF"
++        n.error = "Emails of this type are switched off for this broker or application (Reports & Alerts → Setup)"
++    elif not recipients:
+         n.status = "NO_RECIPIENTS"
+         n.error = "No email address is set for " + ("this broker" if audience == "BROKER" else "administrators")
+     elif not mail_configured():
+diff -ruN -x '*.gif' b27/backend/app/services/settings_service.py b28/backend/app/services/settings_service.py
+--- b27/backend/app/services/settings_service.py	2026-11-27 11:43:39.951363002 +0000
++++ b28/backend/app/services/settings_service.py	2026-11-27 13:48:57.698043454 +0000
+@@ -47,6 +47,12 @@
+         "notify.admin_emails": ([], "Administrators who receive every report and alert"),
+         "notify.broker_emails": ({}, "Contacts of each broker who receive that broker's reports and alerts "
+                                      "({broker code: 'a@x.com, b@y.com'})"),
++        "notify.recipients": ([], "Who receives emails: [{email, name, kinds: heartbeat/alerts/reports, "
++                                  "brokers: ['*'] for all or broker codes}]"),
++        "notify.off": ({}, "Emails switched off per broker ({broker code: 'heartbeat,alerts,reports'})"),
++        "heartbeat_mail.enabled": (False, "Send heartbeat MISSING / RESTORED emails from the platform"),
++        "heartbeat_mail.grace_seconds": (30, "An application must stay down this long before the MISSING email"),
++        "heartbeat_mail.apps_off": ([], "Applications (ids) that get no heartbeat emails"),
+         "reports.enabled": (True, "Send the scheduled Server Health reports"),
+         "reports.times": ("08:30,17:30", "Times of the daily Server Health reports (24 h, comma separated)"),
+         "alerts.enabled": (True, "Send resource usage alerts"),
+@@ -81,7 +87,8 @@
+ _DEFAULT_UPGRADES = {"discovery.lookback_minutes": ((60, 1440), 10080),
+                      "heartbeat.initial_lookback_hours": ((24,), 168),
+                      "discovery.monitor_only_heartbeat_apps": ((True,), False)}
+-_MAX = {"discovery.lookback_minutes": 90 * 1440, "heartbeat.initial_lookback_hours": 90 * 24}
++_MAX = {"discovery.lookback_minutes": 90 * 1440, "heartbeat.initial_lookback_hours": 90 * 24,
++        "heartbeat_mail.grace_seconds": 3600}
+ 
+ 
+ def ensure_defaults(db: Session) -> None:
+@@ -122,18 +129,33 @@
+         if value < 1:
+             raise ValueError("must be >= 1")
+         if key in _MAX and value > _MAX[key]:
+-            raise ValueError(f"must be <= {_MAX[key]} (90 days)")
++            raise ValueError(f"must be <= {_MAX[key]}" + (" (90 days)" if "lookback" in key else ""))
++    elif key == "notify.recipients":
++        value = _recipients(value)
+     elif isinstance(default, list):
+         if not isinstance(value, list) or not all(isinstance(v, str) and v.strip() for v in value):
+             raise ValueError("must be a list of non-empty strings")
+         value = [v.strip() for v in value]
+         if key == "notify.admin_emails":
+             value = [_email(v) for v in value]
++        if key == "heartbeat_mail.apps_off" and not all(v.isdigit() for v in value):
++            raise ValueError("must be application ids")
+     elif key == "notify.broker_emails":
+         if not isinstance(value, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in value.items()):
+             raise ValueError("must map broker codes to email addresses")
+         value = {k.strip().upper(): ", ".join(_email(e) for e in split_emails(v)) for k, v in value.items()
+                  if k.strip() and split_emails(v)}
++    elif key == "notify.off":
++        if not isinstance(value, dict):
++            raise ValueError("must map broker codes to 'heartbeat,alerts,reports'")
++        out = {}
++        for k, v in value.items():
++            kinds = sorted({x.strip().lower() for x in str(v).split(",") if x.strip()})
++            if any(x not in ("heartbeat", "alerts", "reports") for x in kinds):
++                raise ValueError("only heartbeat, alerts and reports can be switched off")
++            if str(k).strip() and kinds:
++                out[str(k).strip().upper()] = ",".join(kinds)
++        value = out
+     elif isinstance(default, dict):
+         if not isinstance(value, dict) or len(value) > 200 or not all(
+                 isinstance(k, str) and k.strip() and len(k) <= 255 and isinstance(v, str) and v.strip() and len(v) <= 64
+@@ -221,3 +243,27 @@
+     if not m or int(m.group(1)) > 23 or int(m.group(2)) > 59:
+         raise ValueError(f"'{t.strip()}' is not a time like 08:30")
+     return f"{int(m.group(1)):02d}:{m.group(2)}"
++
++
++def _recipients(value: Any) -> list[dict]:
++    if not isinstance(value, list) or len(value) > 300:
++        raise ValueError("must be a list of recipients (at most 300)")
++    out, seen = [], set()
++    for r in value:
++        if not isinstance(r, dict):
++            raise ValueError("each recipient needs an email")
++        email = _email(str(r.get("email", "")))
++        if email.lower() in seen:
++            raise ValueError(f"{email} is in the list twice")
++        seen.add(email.lower())
++        kinds = sorted({str(k).strip().lower() for k in r.get("kinds") or []})
++        if not kinds or any(k not in ("heartbeat", "alerts", "reports") for k in kinds):
++            raise ValueError(f"{email}: choose at least one of heartbeat, alerts, reports")
++        brokers = sorted({str(b).strip().upper() for b in r.get("brokers") or [] if str(b).strip()})
++        if not brokers:
++            raise ValueError(f"{email}: choose all brokers or at least one broker")
++        if "*" in brokers:
++            brokers = ["*"]
++        name = str(r.get("name") or "").strip()[:80]
++        out.append({"email": email, "name": name, "kinds": kinds, "brokers": brokers})
++    return out
+diff -ruN -x '*.gif' b27/backend/app/workers/runner.py b28/backend/app/workers/runner.py
+--- b27/backend/app/workers/runner.py	2026-11-27 11:43:39.957570522 +0000
++++ b28/backend/app/workers/runner.py	2026-11-27 13:48:57.699069945 +0000
+@@ -190,7 +190,7 @@
+             self._track(name, AlertType.DISCOVERY_WORKER_FAILURE, False, str(exc))
+ 
+     def notify_tick(self) -> None:
+-        """Scheduled reports (checked every 30 s) and resource alerts (every 60 s)."""
++        """Heartbeat emails (every 10 s), scheduled reports (every tick) and resource alerts (every 60 s)."""
+         name = "notifications"
+         try:
+             from app.integrations.prometheus.client import get_prom_gateway
+@@ -199,6 +199,10 @@
+             prom = get_prom_gateway()
+             now = self.clock()
+             details: dict = {}
++            from app.monitoring import heartbeat_mail
++            with self.sf() as db:
++                details["heartbeat_mail"] = heartbeat_mail.cycle(db, now)
++                db.commit()
+             with self.sf() as db:
+                 for slot in nt.due_report_slots(db, now):
+                     sent = nt.send_reports(db, prom, now, slot=slot)
+@@ -292,7 +296,7 @@
+             ("heartbeat", self.heartbeat_tick, s.worker_tick_seconds),
+             ("discovery", self.discovery_tick, 15),
+             ("maintenance", self.maintenance_tick, s.maintenance_interval_seconds),
+-            ("notifications", self.notify_tick, 30),
++            ("notifications", self.notify_tick, 10),
+             ("logscan", self.logscan_tick, 30),
+         ]
+         threads = []
+diff -ruN -x '*.gif' b27/frontend/src/pages/premium/ReportsAlertsPage.tsx b28/frontend/src/pages/premium/ReportsAlertsPage.tsx
+--- b27/frontend/src/pages/premium/ReportsAlertsPage.tsx	2026-11-27 11:43:39.968762399 +0000
++++ b28/frontend/src/pages/premium/ReportsAlertsPage.tsx	2026-11-27 13:48:57.704246452 +0000
+@@ -1,5 +1,5 @@
+ import { useEffect, useState } from "react";
+-import { AlertTriangle, BellRing, CheckCircle2, FileText, Mail, MailWarning, Save, Send, X } from "lucide-react";
++import { AlertTriangle, BellRing, ChevronDown, ChevronRight, FileText, HeartPulse, Mail, MailWarning, Pencil, Power, Save, Send, Trash2, UserPlus, X, CheckCircle2 } from "lucide-react";
+ import { StatTile } from "@/components/premium/StatTile";
+ import { api } from "@/api/client";
+ import { useFetch } from "@/hooks/useApi";
+@@ -13,15 +13,18 @@
+   recipients: string[]; status: string; error: string | null; created_at: string; sent_at: string | null }
+ interface OpenAlert { server: string; broker_code: string | null; metric: string; item: string | null; value: number | null; level: string; since: string | null; peak: number | null }
+ interface Config { mail: { configured: boolean; sender: string | null; security: string }; timezone: string;
+-  settings: Record<string, unknown> }
++  settings: Record<string, unknown>; old_notifier: "active" | "inactive" | "unknown" }
+ 
+ const KIND: Record<string, [string, string]> = {
+   REPORT: ["Report", "bg-pm-accentbg text-pm-accent"], ALERT: ["Alert", "bg-pm-badbg text-pm-bad"],
+   RESOLVED: ["Resolved", "bg-pm-okbg text-pm-ok"], TEST: ["Test", "bg-pm-surface2 text-pm-muted"],
++  "HEARTBEAT/DOWN": ["Heartbeat missing", "bg-pm-badbg text-pm-bad"], "HEARTBEAT/RECOVERED": ["Heartbeat restored", "bg-pm-okbg text-pm-ok"],
+ };
++const kindOf = (n: { kind: string; severity: string | null }) => KIND[n.kind === "HEARTBEAT" ? `HEARTBEAT/${n.severity}` : n.kind] ?? [n.kind, ""];
+ const STATUS: Record<string, [string, string]> = {
+   SENT: ["Sent", "text-pm-ok"], FAILED: ["Failed", "text-pm-bad"], NO_RECIPIENTS: ["No recipients", "text-amber-500"],
+   MAIL_NOT_CONFIGURED: ["Mail not set up", "text-amber-500"], PENDING: ["Pending", "text-pm-muted"],
++  SWITCHED_OFF: ["Switched off", "text-pm-muted"],
+ };
+ const METRIC: Record<string, string> = { cpu: "CPU", memory: "Memory", pagefile: "Page file", cache: "Cache", disk: "Disk", status: "Server status" };
+ 
+@@ -39,13 +42,13 @@
+     <div className="mx-auto max-w-[1400px]">
+       <div className="mb-6">
+         <h1 className="text-[24px] font-extrabold tracking-tight text-pm-text sm:text-[26px]">Reports <span className="font-medium text-pm-accent">&amp; Alerts</span></h1>
+-        <p className="mt-1 text-[13.5px] text-pm-muted">Server Health reports at the scheduled times, and alerts when a resource stays above the threshold. Everything sent is kept here.</p>
++        <p className="mt-1 text-[13.5px] text-pm-muted">Heartbeat missing / restored emails, resource alerts when a server stays above the threshold, and the scheduled Server Health reports. Everything sent is kept here.</p>
+       </div>
+       <div className="mb-6 grid grid-cols-2 gap-3 sm:gap-4 xl:grid-cols-4">
+         <StatTile icon={<BellRing />} value={open.data?.items.length ?? "—"} label="Open resource alerts" tone={open.data?.items.length ? "bad" : "unk"} />
++        <StatTile icon={<HeartPulse />} value={items.filter((i) => i.kind === "HEARTBEAT" && i.severity === "DOWN").length} label="Heartbeat missing (latest 100)" tone={items.some((i) => i.kind === "HEARTBEAT" && i.severity === "DOWN") ? "bad" : "unk"} />
++        <StatTile icon={<AlertTriangle />} value={items.filter((i) => i.kind === "ALERT").length} label="Resource alerts (latest 100)" tone={items.some((i) => i.kind === "ALERT") ? "bad" : "unk"} />
+         <StatTile icon={<FileText />} value={items.filter((i) => i.kind === "REPORT").length} label="Reports (latest 100)" />
+-        <StatTile icon={<AlertTriangle />} value={items.filter((i) => i.kind === "ALERT").length} label="Alerts (latest 100)" tone={items.some((i) => i.kind === "ALERT") ? "bad" : "unk"} />
+-        <StatTile icon={<CheckCircle2 />} value={items.filter((i) => i.kind === "RESOLVED").length} label="Back to normal" tone="ok" />
+       </div>
+ 
+       {admin && <AdminSetup />}
+@@ -75,21 +78,21 @@
+         <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
+           <h2 className="text-[17px] font-bold text-pm-text">History</h2>
+           <div className="flex rounded-xl bg-pm-surface2 p-1" role="group" aria-label="Type">
+-            {[["", "All"], ["REPORT", "Reports"], ["ALERT", "Alerts"], ["RESOLVED", "Resolved"]].map(([k, l]) => (
++            {[["", "All"], ["HEARTBEAT", "Heartbeat"], ["ALERT", "Alerts"], ["RESOLVED", "Resolved"], ["REPORT", "Reports"]].map(([k, l]) => (
+               <button key={k} onClick={() => setKind(k)} aria-pressed={kind === k}
+                 className={`rounded-lg px-3 py-1.5 text-[12.5px] font-semibold ${kind === k ? "bg-pm-accent text-white" : "text-pm-muted hover:text-pm-text"}`}>{l}</button>
+             ))}
+           </div>
+         </div>
+-        {!items.length ? <p className="py-8 text-center text-[13.5px] text-pm-muted">Nothing sent yet. The next report goes out at the scheduled time.</p> : (
++        {!items.length ? <p className="py-8 text-center text-[13.5px] text-pm-muted">Nothing here yet.</p> : (
+           <div className="overflow-x-auto"><table className="w-full min-w-[760px] text-[13px]">
+             <thead><tr className="text-left text-[12px] text-pm-muted">{["Time", "Type", "Subject", "To", "Status"].map((h) => <th key={h} className="px-3 py-2 font-semibold">{h}</th>)}</tr></thead>
+             <tbody>{items.map((n) => {
+-              const [kl, kc] = KIND[n.kind] ?? [n.kind, ""]; const [sl, sc] = STATUS[n.status] ?? [n.status, ""];
++              const [kl, kc] = kindOf(n); const [sl, sc] = STATUS[n.status] ?? [n.status, ""];
+               return (
+                 <tr key={n.id} className="cursor-pointer border-t border-pm-border hover:bg-pm-surface2" onClick={() => setView(n.id)} data-testid={`hist-${n.id}`}>
+                   <td className="whitespace-nowrap px-3 py-2 tabular-nums text-pm-muted">{fmtStamp(n.created_at, tz)}</td>
+-                  <td className="px-3 py-2"><span className={`rounded-md px-2 py-0.5 text-[11.5px] font-bold ${kc}`}>{kl}</span></td>
++                  <td className="px-3 py-2"><span className={`whitespace-nowrap rounded-md px-2 py-0.5 text-[11.5px] font-bold ${kc}`}>{kl}</span></td>
+                   <td className="px-3 py-2 font-medium text-pm-text">{n.subject}</td>
+                   <td className="px-3 py-2 text-pm-muted">{n.recipients.length ? `${n.recipients.length} recipient${n.recipients.length > 1 ? "s" : ""}` : "—"}</td>
+                   <td className={`whitespace-nowrap px-3 py-2 font-semibold ${sc}`} title={n.error || undefined}>{sl}</td>
+@@ -130,30 +133,36 @@
+ }
+ 
+ function AdminSetup() {
+-  const { brokers } = useLive();
++  const { brokers, apps } = useLive();
+   const { data, reload } = useFetch<Config>("/notify/config");
++  const [off, setOff] = useState<Record<string, string[]>>({});
++  const [appsOff, setAppsOff] = useState<string[]>([]);
++  const [openBroker, setOpenBroker] = useState<string | null>(null);
+   const [s, setS] = useState<Record<string, string>>({});
+-  const [contacts, setContacts] = useState<Record<string, string>>({});
+   const [testTo, setTestTo] = useState("");
+   const { busy, run } = useAction();
+   useEffect(() => {
+     if (!data) return;
+     const st = data.settings;
+-    setS({ admins: ((st["notify.admin_emails"] as string[]) || []).join(", "), times: String(st["reports.times"] ?? ""),
++    setS({ times: String(st["reports.times"] ?? ""),
+       warn: String(st["alerts.warning_pct"]), crit: String(st["alerts.critical_pct"]), sustain: String(st["alerts.sustain_minutes"]),
+-      repeat: String(st["alerts.repeat_hours"]), reports: String(st["reports.enabled"]), alerts: String(st["alerts.enabled"]), down: String(st["alerts.server_down"]) });
+-    setContacts({ ...((st["notify.broker_emails"] as Record<string, string>) || {}) });
++      repeat: String(st["alerts.repeat_hours"]), reports: String(st["reports.enabled"]), alerts: String(st["alerts.enabled"]), down: String(st["alerts.server_down"]),
++      hb: String(st["heartbeat_mail.enabled"]), grace: String(st["heartbeat_mail.grace_seconds"]) });
++    setOff(Object.fromEntries(Object.entries((st["notify.off"] as Record<string, string>) || {}).map(([k, v]) => [k, v.split(",")])));
++    setAppsOff(((st["heartbeat_mail.apps_off"] as string[]) || []).map(String));
+   }, [data]);
+   if (!data) return null;
+   async function save() {
+     const ok = await run(async () => {
+       const put = (k: string, v: unknown) => api.put(`/settings/${k}`, { value: v });
+-      await put("notify.admin_emails", s.admins.split(/[,;\s]+/).filter(Boolean));
+-      await put("notify.broker_emails", Object.fromEntries(Object.entries(contacts).filter(([, v]) => v.trim())));
+       await put("reports.times", s.times);
+       await put("reports.enabled", s.reports === "true");
+       await put("alerts.enabled", s.alerts === "true");
+       await put("alerts.server_down", s.down === "true");
++      await put("heartbeat_mail.enabled", s.hb === "true");
++      await put("heartbeat_mail.grace_seconds", Number(s.grace) || 30);
++      await put("notify.off", Object.fromEntries(Object.entries(off).filter(([, v]) => v.length).map(([k, v]) => [k, v.join(",")])));
++      await put("heartbeat_mail.apps_off", appsOff);
+       for (const [k, key] of [["warn", "alerts.warning_pct"], ["crit", "alerts.critical_pct"], ["sustain", "alerts.sustain_minutes"], ["repeat", "alerts.repeat_hours"]]) await put(key, Number(s[k]));
+       return true;
+     }, "Saved");
+@@ -175,27 +184,17 @@
+       </div>
+       <div className={`mb-5 flex flex-wrap items-center gap-3 rounded-xl px-4 py-3 text-[13.5px] ${data.mail.configured ? "bg-pm-okbg text-pm-ok" : "bg-amber-500/10 text-amber-600"}`} data-testid="mail-status">
+         {data.mail.configured ? <Mail className="h-4 w-4" /> : <MailWarning className="h-4 w-4" />}
+-        <span className="flex-1 font-semibold">{data.mail.configured ? `Mail is set up — sending as ${data.mail.sender}` : "Mail is not set up yet: add SMTP_HOST, SMTP_PORT, SMTP_FROM (and SMTP_USERNAME / SMTP_PASSWORD) to the server's .env and restart the platform. Until then reports and alerts are kept here only."}</span>
+-        <input className={`${pmInput} h-9 w-56`} placeholder="Test to (optional)" value={testTo} onChange={(e) => setTestTo(e.target.value)} aria-label="Send test email to" />
++        <span className="flex-1 font-semibold">{data.mail.configured ? `Mail is set up — sending as ${data.mail.sender}` : "Mail is not set up yet: add SMTP_HOST, SMTP_PORT, SMTP_FROM (and SMTP_USERNAME / SMTP_PASSWORD) to the server's .env and restart the platform. Until then everything is kept here only."}</span>
++        <span className="w-full sm:w-56"><input className={`${pmInput} h-9`} placeholder="Test to (optional)" value={testTo} onChange={(e) => setTestTo(e.target.value)} aria-label="Send test email to" /></span>
+         <button className={`${pmBtn} h-9 border border-current`} disabled={busy} onClick={() => void run(() => api.post("/notify/test", { to: testTo || null }), "Test email processed — see History")}><Send className="h-4 w-4" />Send test email</button>
+       </div>
++      <Switches s={s} setS={setS} off={off} setOff={setOff} appsOff={appsOff} setAppsOff={setAppsOff}
++        openBroker={openBroker} setOpenBroker={setOpenBroker} brokers={brokers} apps={apps} oldNotifier={data.old_notifier} />
++      <Recipients list={(data.settings["notify.recipients"] as Recipient[]) || []} brokers={brokers} onSaved={() => void reload()} />
+       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+         <div>
+-          <h3 className="mb-2 text-[14px] font-bold text-pm-text">Who receives them</h3>
+-          <label className="mb-3 block"><span className="mb-1 block text-[12.5px] font-semibold text-pm-muted">Administrators (every report and alert)</span>
+-            <input className={pmInput} placeholder="admin@modernalgos.com, it@modernalgos.com" value={s.admins ?? ""} onChange={(e) => setS({ ...s, admins: e.target.value })} aria-label="Administrator emails" /></label>
+-          <div className="space-y-2">
+-            {brokers.map((b) => (
+-              <label key={b.id} className="flex flex-wrap items-center gap-2"><span className="w-32 shrink-0 text-[13px] font-semibold text-pm-text">{b.name}</span>
+-                <input className={`${pmInput} min-w-[200px] flex-1`} placeholder="Broker contacts, comma separated" value={contacts[b.code.toUpperCase()] ?? ""} aria-label={`Contacts for ${b.name}`}
+-                  onChange={(e) => setContacts({ ...contacts, [b.code.toUpperCase()]: e.target.value })} /></label>
+-            ))}
+-          </div>
+-          <p className="mt-2 text-[11.5px] text-pm-muted">A broker receives the report and alerts for its own servers; administrators receive all.</p>
+-        </div>
+-        <div>
+           <h3 className="mb-2 text-[14px] font-bold text-pm-text">When</h3>
+-          <div className="mb-3 flex flex-wrap gap-5">{toggle("reports", "Send reports")}{toggle("alerts", "Send alerts")}{toggle("down", "Alert when a server stops reporting")}</div>
++          <div className="mb-3 flex flex-wrap gap-5">{toggle("down", "Alert when a server stops reporting")}</div>
+           <label className="mb-3 block"><span className="mb-1 block text-[12.5px] font-semibold text-pm-muted">Report times ({data.timezone === "Asia/Kolkata" ? "IST" : data.timezone})</span>
+             <input className={pmInput} value={s.times ?? ""} onChange={(e) => setS({ ...s, times: e.target.value })} aria-label="Report times" />
+             <span className="mt-1 block text-[11.5px] text-pm-muted">24-hour, comma separated — e.g. 08:30,17:30</span></label>
+@@ -211,3 +210,185 @@
+     </section>
+   );
+ }
++
++type LiveB = ReturnType<typeof useLive>["brokers"];
++type LiveA = ReturnType<typeof useLive>["apps"];
++const KINDS: [string, string][] = [["heartbeat", "Heartbeat"], ["alerts", "Resource alerts"], ["reports", "Reports"]];
++
++/** On/off for each kind of email: everything, per broker, and per application (heartbeat). */
++function Switches({ s, setS, off, setOff, appsOff, setAppsOff, openBroker, setOpenBroker, brokers, apps, oldNotifier }: {
++  s: Record<string, string>; setS: (v: Record<string, string>) => void; off: Record<string, string[]>; setOff: (v: Record<string, string[]>) => void;
++  appsOff: string[]; setAppsOff: (v: string[]) => void; openBroker: string | null; setOpenBroker: (v: string | null) => void;
++  brokers: LiveB; apps: LiveA; oldNotifier: string }) {
++  const main: [string, string, string, React.ReactNode][] = [
++    ["hb", "Heartbeat emails", "MISSING when an application stops sending its heartbeat, RESTORED when it is back", <HeartPulse key="h" className="h-5 w-5" />],
++    ["alerts", "Resource alerts", "CPU, memory, page file, cache or a drive above the threshold, and back to normal", <AlertTriangle key="a" className="h-5 w-5" />],
++    ["reports", "Server Health reports", "At the report times below, one per broker and one for administrators", <FileText key="r" className="h-5 w-5" />],
++  ];
++  const kindOn = (code: string, k: string) => !(off[code] || []).includes(k);
++  const flip = (code: string, k: string) => {
++    const cur = off[code] || [];
++    setOff({ ...off, [code]: cur.includes(k) ? cur.filter((x) => x !== k) : [...cur, k] });
++  };
++  const masterKey: Record<string, string> = { heartbeat: "hb", alerts: "alerts", reports: "reports" };
++  return (
++    <div className="mb-6" data-testid="switches">
++      <h3 className="mb-2 text-[14px] font-bold text-pm-text">Email switches</h3>
++      <div className="mb-3 grid grid-cols-1 gap-3 md:grid-cols-3">
++        {main.map(([k, label, hint, icon]) => {
++          const on = s[k] === "true";
++          return (
++            <button key={k} type="button" onClick={() => setS({ ...s, [k]: String(!on) })} aria-pressed={on} data-testid={`switch-${k}`}
++              className={`flex items-start gap-3 rounded-xl border p-3 text-left transition ${on ? "border-pm-accent bg-pm-accentbg" : "border-pm-border bg-pm-surface2"}`}>
++              <span className={on ? "text-pm-accent" : "text-pm-muted"}>{icon}</span>
++              <span className="min-w-0 flex-1"><span className="block text-[13.5px] font-bold text-pm-text">{label}</span>
++                <span className="block text-[11.5px] text-pm-muted">{hint}</span></span>
++              <span className={`relative mt-0.5 h-5 w-9 shrink-0 rounded-full ${on ? "bg-pm-accent" : "bg-pm-border"}`}>
++                <span className={`absolute top-0.5 h-4 w-4 rounded-full bg-white shadow transition-all ${on ? "left-[18px]" : "left-0.5"}`} /></span>
++            </button>
++          );
++        })}
++      </div>
++      {s.hb === "true" && oldNotifier === "active" && (
++        <div className="mb-3 rounded-xl bg-amber-500/10 px-4 py-3 text-[13px] text-amber-700 dark:text-amber-400" data-testid="old-notifier">
++          <b>The separate heartbeat-notifier service is still running on the server</b>, so heartbeat emails would arrive twice.
++          Stop it once, in the server terminal: <code className="rounded bg-black/10 px-1.5 py-0.5 font-mono text-[12px]">sudo systemctl disable --now heartbeat-notifier</code>
++        </div>
++      )}
++      {s.hb === "true" && (
++        <label className="mb-3 flex flex-wrap items-center gap-2 text-[13px] text-pm-text">Send MISSING when an application has been down for
++          <span className="inline-block w-20"><input className={`${pmInput} h-8`} inputMode="numeric" value={s.grace ?? ""} onChange={(e) => setS({ ...s, grace: e.target.value.replace(/\D/g, "") })} aria-label="Grace seconds" /></span>seconds</label>
++      )}
++      <div className="overflow-x-auto rounded-xl border border-pm-border">
++        <table className="w-full min-w-[560px] text-[13px]" data-testid="switch-table">
++          <thead><tr className="bg-pm-surface2 text-left text-[12px] text-pm-muted"><th className="px-3 py-2 font-bold">Broker</th>
++            {KINDS.map(([k, l]) => <th key={k} className="px-3 py-2 text-center font-bold">{l}</th>)}</tr></thead>
++          <tbody>{brokers.map((b) => {
++            const code = b.code.toUpperCase(); const mine = apps.filter((a) => a.broker_id === b.id);
++            const offCount = mine.filter((a) => appsOff.includes(String(a.id))).length;
++            return (
++              <FragmentRow key={b.id}>
++                <tr className="border-t border-pm-border">
++                  <td className="px-3 py-2">
++                    <button type="button" className="flex items-center gap-1.5 font-semibold text-pm-text hover:text-pm-accent" onClick={() => setOpenBroker(openBroker === code ? null : code)} aria-expanded={openBroker === code}>
++                      {openBroker === code ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}{b.name}</button>
++                    {offCount > 0 && <div className="pl-6 text-[11.5px] text-pm-muted">{offCount} application{offCount > 1 ? "s" : ""} without heartbeat emails</div>}
++                  </td>
++                  {KINDS.map(([k]) => {
++                    const master = s[masterKey[k]] === "true"; const on = kindOn(code, k);
++                    return (
++                      <td key={k} className="px-3 py-2 text-center">
++                        <button type="button" onClick={() => flip(code, k)} aria-pressed={on} aria-label={`${k} for ${b.name}`} data-testid={`sw-${code}-${k}`}
++                          className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[12px] font-bold ${!master ? "bg-pm-surface2 text-pm-muted opacity-60" : on ? "bg-pm-okbg text-pm-ok" : "bg-pm-surface2 text-pm-muted"}`}
++                          title={!master ? "Switched off for everyone above" : undefined}>
++                          <Power className="h-3.5 w-3.5" />{on ? "On" : "Off"}</button>
++                      </td>
++                    );
++                  })}
++                </tr>
++                {openBroker === code && (
++                  <tr className="bg-pm-surface2/50"><td colSpan={4} className="px-3 pb-3 pt-1">
++                    <div className="mb-1.5 pl-6 text-[12px] font-semibold text-pm-muted">Heartbeat emails per application</div>
++                    {!mine.length ? <div className="pl-6 text-[12.5px] text-pm-muted">No applications.</div> : (
++                      <div className="flex flex-wrap gap-2 pl-6">{mine.map((a) => {
++                        const on = !appsOff.includes(String(a.id));
++                        return (
++                          <button key={a.id} type="button" aria-pressed={on} data-testid={`app-sw-${a.id}`}
++                            onClick={() => setAppsOff(on ? [...appsOff, String(a.id)] : appsOff.filter((x) => x !== String(a.id)))}
++                            className={`rounded-lg px-2.5 py-1 text-[12px] font-semibold ${on ? "bg-pm-okbg text-pm-ok" : "bg-pm-surface2 text-pm-muted line-through"}`}>{a.name}</button>
++                        );
++                      })}</div>
++                    )}
++                  </td></tr>
++                )}
++              </FragmentRow>
++            );
++          })}</tbody>
++        </table>
++      </div>
++      <p className="mt-2 text-[11.5px] text-pm-muted">Off for a broker = no email of that kind about that broker (to its contacts or to administrators); it is still recorded in History as “Switched off”. Click a broker to switch heartbeat emails off for single applications. Press Save to apply.</p>
++    </div>
++  );
++}
++
++function FragmentRow({ children }: { children: React.ReactNode }) { return <>{children}</>; }
++
++interface Recipient { email: string; name: string; kinds: string[]; brokers: string[] }
++const KIND_LABEL: Record<string, string> = { heartbeat: "Heartbeat", alerts: "Resource alerts", reports: "Reports" };
++
++/** Everyone who receives emails, what they get and for which brokers. Changes are saved at once. */
++function Recipients({ list, brokers, onSaved }: { list: Recipient[]; brokers: LiveB; onSaved: () => void }) {
++  const { busy, run } = useAction();
++  const [edit, setEdit] = useState<{ index: number | null; r: Recipient } | null>(null);
++  const name = (code: string) => brokers.find((b) => b.code.toUpperCase() === code)?.name ?? code;
++  async function store(next: Recipient[], msg: string) {
++    if (await run(() => api.put("/settings/notify.recipients", { value: next }), msg)) { setEdit(null); onSaved(); }
++  }
++  const blank: Recipient = { email: "", name: "", kinds: ["heartbeat", "alerts", "reports"], brokers: ["*"] };
++  return (
++    <div className="mb-6" data-testid="recipients">
++      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
++        <h3 className="text-[14px] font-bold text-pm-text">Who receives emails <span className="font-normal text-pm-muted">({list.length})</span></h3>
++        <button type="button" className={`${pmBtn} h-9 bg-pm-accent text-white`} onClick={() => setEdit({ index: null, r: blank })} data-testid="add-recipient"><UserPlus className="h-4 w-4" />Add recipient</button>
++      </div>
++      {!list.length ? <p className="rounded-xl border border-dashed border-pm-border p-5 text-center text-[13px] text-pm-muted">Nobody receives emails yet. Add the people who should get heartbeat emails, alerts and reports.</p> : (
++        <div className="overflow-x-auto rounded-xl border border-pm-border">
++          <table className="w-full min-w-[640px] text-[13px]" data-testid="recipient-table">
++            <thead><tr className="bg-pm-surface2 text-left text-[12px] text-pm-muted">{["Email", "Gets", "Brokers", ""].map((h) => <th key={h} className="px-3 py-2 font-bold">{h}</th>)}</tr></thead>
++            <tbody>{list.map((r, i) => (
++              <tr key={r.email} className="border-t border-pm-border" data-testid={`recipient-${r.email}`}>
++                <td className="px-3 py-2"><div className="font-semibold text-pm-text">{r.email}</div>{r.name && <div className="text-[12px] text-pm-muted">{r.name}</div>}</td>
++                <td className="px-3 py-2"><div className="flex flex-wrap gap-1">{r.kinds.map((k) => <span key={k} className="rounded-md bg-pm-accentbg px-2 py-0.5 text-[11.5px] font-bold text-pm-accent">{KIND_LABEL[k] ?? k}</span>)}</div></td>
++                <td className="px-3 py-2 text-pm-text">{r.brokers.includes("*") ? <span className="font-semibold">All brokers</span> : r.brokers.map(name).join(", ")}</td>
++                <td className="whitespace-nowrap px-3 py-2 text-right">
++                  <button type="button" title="Send a test email" aria-label={`Send a test email to ${r.email}`} className="rounded-lg p-1.5 text-pm-muted hover:bg-pm-surface2 hover:text-pm-accent" disabled={busy}
++                    onClick={() => void run(() => api.post("/notify/test", { to: r.email }), `Test email sent to ${r.email} — see History`)}><Send className="h-4 w-4" /></button>
++                  <button type="button" title="Edit" aria-label={`Edit ${r.email}`} className="rounded-lg p-1.5 text-pm-muted hover:bg-pm-surface2 hover:text-pm-accent" onClick={() => setEdit({ index: i, r: { ...r } })}><Pencil className="h-4 w-4" /></button>
++                  <button type="button" title="Remove" aria-label={`Remove ${r.email}`} className="rounded-lg p-1.5 text-pm-muted hover:bg-pm-badbg hover:text-pm-bad" disabled={busy}
++                    onClick={() => void store(list.filter((_, j) => j !== i), `${r.email} removed`)}><Trash2 className="h-4 w-4" /></button>
++                </td>
++              </tr>))}</tbody>
++          </table>
++        </div>
++      )}
++      <p className="mt-2 text-[11.5px] text-pm-muted">“All brokers” = every heartbeat email and alert, and the combined report. A broker's recipient gets that broker's heartbeat emails and alerts and its own report. Changes here are saved at once.</p>
++      {edit && <RecipientForm initial={edit.r} brokers={brokers} busy={busy} onCancel={() => setEdit(null)}
++        onSave={(r) => void store(edit.index === null ? [...list, r] : list.map((x, j) => (j === edit.index ? r : x)), edit.index === null ? `${r.email} added` : `${r.email} saved`)} />}
++    </div>
++  );
++}
++
++function RecipientForm({ initial, brokers, busy, onCancel, onSave }: { initial: Recipient; brokers: LiveB; busy: boolean; onCancel: () => void; onSave: (r: Recipient) => void }) {
++  const [r, setR] = useState<Recipient>(initial);
++  const all = r.brokers.includes("*");
++  const okEmail = /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(r.email.trim());
++  const ok = okEmail && r.kinds.length > 0 && r.brokers.length > 0;
++  const flipKind = (k: string) => setR({ ...r, kinds: r.kinds.includes(k) ? r.kinds.filter((x) => x !== k) : [...r.kinds, k] });
++  const flipBroker = (c: string) => setR({ ...r, brokers: r.brokers.includes(c) ? r.brokers.filter((x) => x !== c) : [...r.brokers.filter((x) => x !== "*"), c] });
++  const chip = (on: boolean) => `rounded-lg px-3 py-1.5 text-[12.5px] font-semibold ${on ? "bg-pm-accent text-white" : "bg-pm-surface2 text-pm-muted hover:text-pm-text"}`;
++  return (
++    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-3" onClick={onCancel} role="dialog" aria-modal="true" data-testid="recipient-form">
++      <div className="max-h-[92vh] w-full max-w-[560px] space-y-4 overflow-y-auto rounded-2xl bg-pm-surface p-5 shadow-2xl" onClick={(e) => e.stopPropagation()}>
++        <div className="text-[17px] font-bold text-pm-text">{initial.email ? "Edit recipient" : "Add recipient"}</div>
++        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
++          <label className="block"><span className="mb-1 block text-[12.5px] font-semibold text-pm-muted">Email</span>
++            <input className={pmInput} value={r.email} onChange={(e) => setR({ ...r, email: e.target.value })} placeholder="name@company.com" aria-label="Email" autoFocus /></label>
++          <label className="block"><span className="mb-1 block text-[12.5px] font-semibold text-pm-muted">Name (optional)</span>
++            <input className={pmInput} value={r.name} onChange={(e) => setR({ ...r, name: e.target.value })} placeholder="e.g. Kedia IT team" aria-label="Name" /></label>
++        </div>
++        {r.email.trim() && !okEmail && <div className="-mt-2 text-[12.5px] text-pm-bad">Enter a valid email address.</div>}
++        <div><div className="mb-1.5 text-[12.5px] font-semibold text-pm-muted">Gets</div>
++          <div className="flex flex-wrap gap-2">{Object.entries(KIND_LABEL).map(([k, l]) => <button key={k} type="button" aria-pressed={r.kinds.includes(k)} className={chip(r.kinds.includes(k))} onClick={() => flipKind(k)} data-testid={`kind-${k}`}>{l}</button>)}</div></div>
++        <div><div className="mb-1.5 text-[12.5px] font-semibold text-pm-muted">For</div>
++          <div className="flex flex-wrap gap-2">
++            <button type="button" aria-pressed={all} className={chip(all)} onClick={() => setR({ ...r, brokers: all ? [] : ["*"] })} data-testid="broker-all">All brokers</button>
++            {brokers.map((b) => { const c = b.code.toUpperCase(); return <button key={b.id} type="button" aria-pressed={!all && r.brokers.includes(c)} className={chip(!all && r.brokers.includes(c))} onClick={() => flipBroker(c)} data-testid={`broker-${c}`}>{b.name}</button>; })}
++          </div></div>
++        <div className="flex justify-end gap-2 pt-1">
++          <button type="button" className={`${pmBtn} bg-pm-surface2 text-pm-text`} onClick={onCancel}>Cancel</button>
++          <button type="button" className={`${pmBtn} bg-pm-accent text-white`} disabled={busy || !ok} onClick={() => onSave({ ...r, email: r.email.trim(), name: r.name.trim() })} data-testid="save-recipient"><Save className="h-4 w-4" />Save</button>
++        </div>
++      </div>
++    </div>
++  );
++}

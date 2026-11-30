@@ -1,0 +1,67 @@
+[
+ [
+  "overview has 5 summary cards",
+  true,
+  "{\"Total Brokers\": \"1\", \"Total Applications\": \"5\", \"UP\": \"5\", \"DOWN\": \"0\", \"UNKNOWN\": \"0\"}"
+ ],
+ [
+  "broker card shows last activity",
+  true,
+  "KE | KEDIA | KEDIA | All up | 5 | Total | 5 | Up | 0 | Down | 0 | Unknown | Last activity: 9 s ago | Open"
+ ],
+ [
+  "sidebar items",
+  true,
+  "HEARTBEAT MONITOR | Overview | BROKERS | 1 | KEDIA | Unresolved | SYSTEM | Elasticsearch | Connected | Monitoring engine | Running | Users & Access | Settings & Admin | Light mode | AD | Platform Admi"
+ ],
+ [
+  "app card fields",
+  true,
+  "AT_Trades | ip-10-20-1-15 | HEARTBEAT OK | Last heartbeat | 13 Nov, 16:53:29 IST | Time elapsed | 10 s ago | Expected every | 30 s \u00b7 timeout 30 s | Monitoring | Active"
+ ],
+ [
+  "WhiteBoxEngine turned DOWN without reload",
+  true,
+  "after 41s, navigations=0"
+ ],
+ [
+  "DOWN filter shows only down apps",
+  true,
+  "1 shown"
+ ],
+ [
+  "Clear filters restores all",
+  true,
+  ""
+ ],
+ [
+  "new broker ZERODHA appeared in sidebar live",
+  true,
+  ""
+ ],
+ [
+  "no polling: API requests in 30 s",
+  true,
+  "0 requests: []"
+ ],
+ [
+  "theme persists after reload",
+  true,
+  ""
+ ],
+ [
+  "no console errors",
+  true,
+  "[]"
+ ],
+ [
+  "mobile overview: no horizontal scroll",
+  true,
+  "390 vs 390"
+ ],
+ [
+  "mobile broker: no horizontal scroll",
+  true,
+  "390 vs 390"
+ ]
+]
